@@ -1,17 +1,24 @@
 """python3 -m unittest discover -s tests"""
+import base64
 import contextlib
 import csv
 import gzip
+import html.parser
 import io
 import json
 import math
 import os
 import re
+import shlex
 import shutil
+import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unicodedata
 import unittest
 import unittest.mock
@@ -25,6 +32,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, 'data')
 sys.path.insert(0, os.path.dirname(HERE))
 import qm2paper as qp
+
+NO_BROWSER = shlex.quote(sys.executable.replace('\\', '/')) + ' --version %s'     # for BROWSER: nothing opens on the computer that runs the tests
 
 
 def job(name, n=0):
@@ -2573,10 +2582,35 @@ class Reaction(Folder):
         gau(self.at('R', 'broken.log'), -1., end=False)
         return self.dir
 
+    def lacking(self):
+        """A reaction with an intermediate that has no frequencies, and a product that has another level too."""
+        for name, E, turn, more in (('R', -158., 180, dict(freqs=(50., 900.))), ('TS1', -157.97, 120, dict(freqs=(-600., 900.))), ('IM', -157.99, 100, {}), ('TS2', -157.98, 90, dict(freqs=(-500., 900.))),
+                                    ('P', -158.01, 60, dict(freqs=(60., 900.)))):
+            route = '# opt%s%s b3lyp/6-31g(d)' % ('=(ts,calcfc)' * name.startswith('TS'), ' freq' * bool(more))
+            gau(self.at(name + '.log'), E, route, chain(turn), **dict(dict(ZPE=.13, dH=.14, dG=.1) if more else {}, **more))
+        return self.dir
+
 
 class Paper(Reaction):
     def paper(self, **k):
         return qp.compose(qp.load(self.reaction(), **k))
+
+    def test_the_level_of_the_structures_is_that_of_those_that_are_shown(self):
+        for name, E, turn, method in (('a', -158., 180, 'b3lyp'), ('b', -158.01, 60, 'b3lyp'), ('c', -158.02, 100, 'b3lyp'), ('d', -157.9, 140, 'm062x'), ('e', -157.91, 80, 'm062x')):
+            gau(self.at(name + '.log'), E, '# opt freq %s/6-31g(d)' % method, chain(turn), ZPE=.13, dH=.14, dG=.1, freqs=(50., 900.))
+        p = qp.load(self.dir, level='M06-2X/6-31G(d)')
+        self.assertEqual(([s.label for s in p.sets[0].states], p.sets[0].level), (['e', 'd'], 'M06-2X/6-31G(d)'))
+        self.assertEqual([s.G for s in p.sets[0].states], [-157.81, -157.8])
+        self.assertNotIn('B3LYP', re.sub('<[^>]+>', '', qp.compose(p).html().partition('Computational methods')[2].partition('Results')[0]))
+
+    def test_a_structure_that_drops_out_last_has_no_part_in_the_level(self):
+        """The level is chosen while a is still there. Then b is the only one with a Gibbs energy."""
+        gau(self.at('a.log'), -158., '# opt b3lyp/6-31g(d)', chain(180))
+        gau(self.at('b.log'), -157.9, '# opt freq m062x/6-31g(d)', chain(60), ZPE=.13, dH=.14, dG=.1, freqs=(50., 900.))
+        gau(self.at('b_sp.log'), -158.01, '# b3lyp/6-31g(d)', chain(60))
+        gau(self.at('c.log'), -158.02, '# pbe1pbe/6-31g(d)', chain(100))
+        g = qp.load(self.dir).sets[0]
+        self.assertEqual(([s.label for s in g.states], g.energy, g.level), (['b'], 'G', 'B3LYP/6-31G(d)//M06-2X/6-31G(d)'))
 
     def test_methods_state_the_levels_and_cite_them(self):
         d = self.paper()
@@ -2587,6 +2621,40 @@ class Paper(Reaction):
         for who in ('Becke', 'Zhao', 'Weigend', 'Marenich', 'Frisch', 'Hariharan'):
             self.assertTrue(any(who in r for r in refs), who)
         self.assertEqual(sorted(d.cited), list(range(1, len(refs) + 1)))        # nothing cited is missing, nothing listed is uncited
+
+    def test_wide_figures_stand_between_the_columns(self):
+        """Not in them: Safari draws what follows such a figure twice."""
+        class Boxes(html.parser.HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.open, self.wide, self.empty = [], [], 0
+
+            def handle_starttag(self, tag, attrs):
+                if tag not in ('meta', 'wbr', 'br'):
+                    name = dict(attrs).get('class') or ''
+                    if 'wide' in name.split():
+                        self.wide.append([x for x in self.open if x[1] == 'cols'])
+                    self.open.append([tag, name, False])
+
+            def handle_endtag(self, tag):
+                self.test.assertEqual(self.open[-1][0], tag)
+                self.empty += self.open[-1][1] == 'cols' and not self.open[-1][2]
+                self.open.pop()
+
+            def handle_data(self, data):
+                for x in self.open if data.strip() else ():
+                    x[2] = True
+
+        numbers = {'energy': 'G', 'states': {'R': 0, 'TS': 10, 'P': -5}}
+        many = {'energy': 'G', 'states': dict({'R': 0}, **{'%s%d' % (x, k): 5. + k for k in range(1, 9) for x in ('TS', 'IM')})}
+        for source, wide in ((self.reaction(), 1), (numbers, 0), (many, 1)):
+            page, boxes = qp.compose(qp.load(source)).html(), Boxes()
+            boxes.test = self
+            boxes.feed(page)
+            self.assertNotIn('column-span', page)
+            self.assertGreaterEqual(len(boxes.wide), wide)
+            self.assertFalse(any(boxes.wide), boxes.wide)
+            self.assertEqual((boxes.empty, boxes.open), (0, []))
 
     def test_one_transition_state_is_named_in_the_singular(self):
         text = qp.compose(qp.load(self.reaction())).text()
@@ -3134,18 +3202,217 @@ class Interface(Reaction):
                 got = e.read()
                 return e.code, got if raw else json.loads(got)
 
-    def page(self, answer):
-        status, page = self.ask('/paper?tab=one&t=%s&n=%s' % (self.server.token, answer['n']), raw=True)
-        self.assertEqual(status, 200)
-        return page.decode()
-
     def test_only_the_right_browser_gets_in(self):
         self.assertEqual(self.ask('/?t=' + self.server.token, raw=True)[0], 200)
-        for path, k in (('/', {}), ('/?t=wrong', {}), ('/?t=' + self.server.token, {'host': 'evil.example'}), ('/paper?tab=one', {})):
+        for path, k in (('/', {}), ('/?t=wrong', {}), ('/?t=' + self.server.token, {'host': 'evil.example'})):
             self.assertEqual(self.ask(path, raw=True, **k)[0], 403, (path, k))
         self.assertEqual(self.ask('/api/folder', {'path': self.dir}, token='wrong', raw=True)[0], 403)
         self.assertEqual(self.ask('/api/folder', {'path': self.dir}, host='evil.example', raw=True)[0], 403)
         self.assertEqual(self.server.server_address[0], '127.0.0.1')
+
+    def test_the_address_that_opens_by_itself_works_once(self):
+        """Everybody on a computer can see the command that started a browser, for as long as it runs."""
+        address = self.server.invitation()
+        path = address[address.index('/', 8):]
+        self.assertNotIn(self.server.token, address)
+        for bad in ('/?once=wrong', '/?once=', path + 'x'):
+            self.assertEqual(self.ask(bad, raw=True)[0], 403, bad)
+        self.assertEqual(self.ask(path, host='evil.example', raw=True)[0], 403)
+        with urllib.request.urlopen(address) as r:              # the first visit goes on to the real one
+            self.assertEqual((r.status, r.url), (200, self.server.address))
+        self.assertEqual(self.ask(path, raw=True)[0], 403)
+        self.assertEqual(self.ask('/?once=' + self.server.token, raw=True)[0], 403)
+
+    def test_a_page_of_an_earlier_start(self):
+        for action in ('folder', 'upload'):
+            self.assertEqual(self.ask('/api/' + action, {}, token='of yesterday'), (403, {'error': 'This page belongs to an earlier start of qm2paper. Open the address it printed in the terminal.'}))
+
+    def shown(self, answer):
+        self.assertEqual(answer[0], 200, answer[1])
+        return [[(x['label'], x['value']) for x in g['states']] for g in answer[1]['sets']], [(x['file'], x['why']) for x in answer[1]['left']]
+
+    def test_what_lacks_an_energy_is_there_for_the_next_choice(self):
+        got = first = self.ask('/api/paper', {'spec': {'folder': self.lacking()}})
+        without = [[('R', '0.0'), ('TS1', '18.8'), ('TS2', '12.6'), ('P', '−6.3')]], [('IM.log', 'no Gibbs energy (no frequency job)')]
+        self.assertEqual(self.shown(got), without)
+        for energy, seen in (('G', without), ('E', ([[('R', '0.0'), ('TS1', '18.8'), ('IM', '6.3'), ('TS2', '12.6'), ('P', '−6.3')]], [])), ('H', (without[0], [('IM.log', 'no enthalpy (no frequency job)')])), ('G', without)):
+            spec = got[1]['spec']
+            self.assertEqual([x['label'] for x in spec['sets'][0]['states']], ['R', 'TS1', 'IM', 'TS2', 'P'])
+            spec['sets'][0]['energy'] = energy
+            got = self.ask('/api/paper', {'spec': spec})
+            self.assertEqual(self.shown(got), seen, energy)
+        self.assertEqual(got[1]['spec'], first[1]['spec'])
+        body = json.loads(self.ask('/api/export', {'kind': 'json'}, raw=True)[1])                       # what is taken home holds what is in the paper
+        self.assertEqual(([x['label'] for x in body['sets'][0]['states']], body['left_out']), (['R', 'TS1', 'TS2', 'P'], {'IM.log': 'no Gibbs energy (no frequency job)'}))
+        body['sets'][0]['energy'] = 'E'
+        q = qp.load(body)
+        self.assertEqual([(os.path.basename(l.file), l.why) for l in q.left], [('IM.log', 'not in the list of states')])                      # that it has no Gibbs energy is no reason now
+
+    def test_energies_that_can_be_chosen(self):
+        """Those that the states which are shown or two of them all have: the others are left out for as long as it is shown."""
+        got = self.ask('/api/paper', {'spec': {'folder': self.lacking()}})[1]
+        for energy in ('G', 'E', 'H'):
+            got['spec']['sets'][0]['energy'] = energy
+            got = self.ask('/api/paper', {'spec': got['spec']})[1]
+            self.assertEqual(got['sets'][0]['energies'], ['E', 'E0', 'H', 'G'], energy)
+        typed = lambda *states, **k: self.ask('/api/paper', {'spec': dict({'states': [dict({'label': name}, **x) for name, x in states]}, **k)})[1]['sets'][0]['energies']
+        self.assertEqual(typed(('R', {'E': 0, 'G': 0}), ('TS', {'E': 20, 'G': 19}), ('P', {'G': -5}), energy='G'), ['G'])       # a number that nobody gave cannot be asked for
+        self.assertEqual(typed(('R', {'E': 0, 'G': 0}), ('P', {'E': 2, 'G': -5}), energy='G'), ['E', 'G'])
+        for name in ('R', 'TS1'):
+            os.remove(self.at(name + '.log'))
+        got = self.ask('/api/paper', {'spec': {'folder': self.dir}})[1]
+        for energy, names in (('G', ['TS2', 'P']), ('E', ['IM', 'TS2', 'P'])):
+            got['spec']['sets'][0]['energy'] = energy
+            got = self.ask('/api/paper', {'spec': got['spec']})[1]
+            self.assertEqual((got['sets'][0]['energies'], [x['label'] for x in got['sets'][0]['states']]), (['E', 'E0', 'H', 'G'], names))
+        os.remove(self.at('TS2.log'))
+        got = self.ask('/api/paper', {'spec': {'folder': self.dir, 'energy': 'E'}})[1]                 # one of two has it: nothing to compare
+        self.assertEqual((got['sets'][0]['energies'], len(got['sets'][0]['states'])), (['E'], 2))
+
+    def test_choices_of_the_one_state_that_is_left(self):
+        """Three structures at three levels: one of them is shown, with what it has, and the others for the energy that all have."""
+        gau(self.at('one.log'), -158., '# opt freq b3lyp/6-31g(d)', chain(180), ZPE=.13, dH=.14, dG=.1, freqs=(50., 900.))
+        gau(self.at('two.log'), -157., '# opt pbe1pbe/6-31g(d)', chain(60))
+        gau(self.at('three.log'), -156., '# opt hf/6-31g(d)', chain(100))
+        first = got = self.ask('/api/paper', {'spec': {'folder': self.dir}})[1]
+        seen = lambda a: [(x['energy'], x['level'], x['energies'], x['levels'], [y['label'] for y in x['states']]) for x in a['sets']]
+        self.assertEqual(seen(got), [('G', 'B3LYP/6-31G(d)', ['E', 'E0', 'H', 'G'], ['B3LYP/6-31G(d)'], ['one'])])
+        self.assertEqual(seen(self.ask('/api/paper', {'spec': got['spec']})[1]), seen(first))
+        got['spec']['sets'][0]['energy'] = 'E'
+        got = self.ask('/api/paper', {'spec': got['spec']})[1]
+        self.assertEqual(got['sets'][0]['levels'], ['B3LYP/6-31G(d)', 'HF/6-31G(d)', 'PBE0/6-31G(d)'])
+        for level, name in (('HF/6-31G(d)', 'three'), ('PBE0/6-31G(d)', 'two'), ('B3LYP/6-31G(d)', 'one')):
+            got['spec']['sets'][0]['level'] = level
+            got = self.ask('/api/paper', {'spec': got['spec']})[1]
+            self.assertEqual([y['label'] for y in got['sets'][0]['states']], [name])
+
+    def test_a_level_that_only_some_structures_have(self):
+        for name, E, turn, method in (('a', -158., 180, 'b3lyp'), ('b', -158.01, 60, 'b3lyp'), ('c', -158.02, 100, 'b3lyp'), ('d', -157.9, 140, 'm062x'), ('e', -157.91, 80, 'm062x')):
+            gau(self.at(name + '.log'), E, '# opt freq %s/6-31g(d)' % method, chain(turn), ZPE=.13, dH=.14, dG=.1, freqs=(50., 900.))
+        got = first = self.ask('/api/paper', {'spec': {'folder': self.dir}})
+        self.assertEqual(self.shown(first), ([[('c', '0.0'), ('b', '6.3'), ('a', '12.6')]], [('d.log', 'no energy at B3LYP/6-31G(d)'), ('e.log', 'no energy at B3LYP/6-31G(d)')]))
+        for level, seen in (('M06-2X/6-31G(d)', ([[('e', '0.00'), ('d', '6.28')]], [(x + '.log', 'no energy at M06-2X/6-31G(d)') for x in 'abc'])), ('B3LYP/6-31G(d)', self.shown(first))):
+            self.assertEqual(got[1]['sets'][0]['levels'], ['B3LYP/6-31G(d)', 'M06-2X/6-31G(d)'])
+            got[1]['spec']['sets'][0]['level'] = level
+            got = self.ask('/api/paper', {'spec': got[1]['spec']})
+            self.assertEqual((self.shown(got), got[1]['sets'][0]['level'], got[1]['sets'][0]['energy']), (seen, level, 'G'))
+
+    def test_a_change_of_words_changes_no_number(self):
+        """All count when the level is chosen at first, and those with frequencies once Gibbs energies are asked for."""
+        for name, E, turn, method, freq in (('a', -156., 180, 'hf', 0), ('b', -156.01, 60, 'hf', 0), ('c', -156.02, 100, 'hf', 1), ('d', -156.03, 140, 'hf', 1), ('e', -157.91, 80, 'b3lyp', 0), ('f', -157.92, 160, 'b3lyp', 0)):
+            gau(self.at(name + '.log'), E, '# opt%s %s/6-31g(d)' % (' freq' * freq, method), chain(turn), **(dict(ZPE=.13, dH=.14, dG=.1, freqs=(50., 900.)) if freq else {}))
+            if freq:
+                gau(self.at(name + '_sp.log'), E - 2 + .02 * (name == 'd'), '# m062x/def2tzvp', chain(turn))
+        first = got = self.ask('/api/paper', {'spec': {'folder': self.dir}})
+        for title in ('One', 'Two'):
+            got[1]['spec']['title'] = title
+            got = self.ask('/api/paper', {'spec': got[1]['spec']})
+            self.assertEqual((self.shown(got)[0], got[1]['sets'][0]['level'], got[1]['sets'][0]['energy']), (self.shown(first)[0], first[1]['sets'][0]['level'], first[1]['sets'][0]['energy']))
+
+    def test_conformers_stay_sorted(self):
+        for name, turn, E, dG in (('a', 180, -158., .1), ('b', 60, -158.002, .105), ('c', 100, -157.999, .095)):
+            gau(self.at(name + '.log'), E, '# opt freq b3lyp/6-31g(d)', chain(turn), ZPE=.13, dH=.14, dG=dG, freqs=(50., 900.))
+        first = got = self.ask('/api/paper', {'spec': {'folder': self.dir}})
+        names = lambda: [x for x, _ in self.shown(got)[0][0]]
+        for key, v, order in (('energy', 'G', 'cab'), ('energy', 'E', 'bac'), ('type', 'reaction', 'cab'), ('type', 'conformers', 'bac'), ('energy', 'G', 'cab')):       # by the energy that is shown
+            got[1]['spec']['sets'][0][key] = v
+            got[1]['spec']['sets'][0].pop('reference', None)
+            got = self.ask('/api/paper', {'spec': got[1]['spec']})
+            self.assertEqual(''.join(names()), order, (key, v))
+        self.assertEqual((got[1]['spec'], got[1]['sets']), (first[1]['spec'], first[1]['sets']))
+        self.assertNotIn('//', self.ask('/api/export', {'kind': 'json'}, raw=True)[1].decode())
+        g = got[1]['spec']['sets'][0]
+        g['states'].reverse()                                                   # until somebody gives them another order
+        del g[qp.ORDER]
+        for energy in 'GEG':
+            got[1]['spec']['sets'][0]['energy'] = energy
+            got = self.ask('/api/paper', {'spec': got[1]['spec']})
+            self.assertEqual(''.join(names()), 'bac')
+
+    def test_a_doubt_about_the_order_stays(self):
+        for name, E, turn, freqs in (('cis', -158., 180, (50., 900.)), ('barrier', -157.97, 120, (-600., 900.)), ('trans', -158.01, 60, (60., 900.))):
+            gau(self.at(name + '.log'), E, '# opt%s freq b3lyp/6-31g(d)' % ('=(ts,calcfc)' if name == 'barrier' else ''), chain(turn), ZPE=.13, dH=.14, dG=.1, freqs=freqs)
+        doubt = 'The names do not say which side is the reactant. cis was taken because it is higher in energy.'
+        got = self.ask('/api/paper', {'spec': {'folder': self.dir}})[1]
+        self.assertEqual(got['sets'][0]['checks'][0], doubt)
+        got['spec']['title'] = 'Another'
+        got = self.ask('/api/paper', {'spec': got['spec']})[1]
+        self.assertEqual(got['sets'][0]['checks'][0], doubt)
+        moved = json.loads(json.dumps(got['spec']))
+        moved['sets'][0]['states'].reverse()
+        del moved['sets'][0][qp.ORDER]
+        self.assertNotIn('reactant', ' '.join(self.ask('/api/paper', {'spec': moved})[1]['sets'][0]['checks']))
+        got['spec']['sets'][0]['states'][0]['label'] = 'Reactant'
+        self.assertNotIn('reactant.', ' '.join(self.ask('/api/paper', {'spec': got['spec']})[1]['sets'][0]['checks']))
+
+    def left_out(self, spec, *labels):
+        """Leave states out as the window does it, and only these."""
+        spec = json.loads(json.dumps(spec))
+        for g in spec['sets']:
+            for x in g['states']:
+                x.pop('unused', None)
+                if '%s/%s' % (g['name'], x['label']) in labels or x['label'] in labels:
+                    x['unused'] = True
+        return self.ask('/api/paper', {'spec': spec})
+
+    def test_states_that_the_window_leaves_out(self):
+        first = self.ask('/api/paper', {'spec': {'folder': self.reaction()}})[1]
+        spec = json.loads(json.dumps(first['spec']))
+        spec['sets'][0]['reference'] = 'P'
+        got = self.left_out(spec, 'P')
+        self.assertEqual(self.shown(got), ([[('R', '0.0'), ('TS', '18.8')]], [('R/broken.log', 'stops before the end of the calculation')]))    # it has a row of its own there
+        spec = got[1]['spec']
+        self.assertEqual([(x['label'], x.get('unused')) for x in spec['sets'][0]['states']], [('R', None), ('TS', None), ('P', True)])
+        self.assertEqual(spec['sets'][0]['reference'], 'P')
+        self.assertIn('P/opt.logleft out by hand', re.sub('<[^>]+>', '', got[1]['page']))
+        body = self.ask('/api/export', {'kind': 'json'}, raw=True)[1].decode()                          # what is taken home knows nothing of the marks
+        self.assertEqual((body.count('unused'), body.count('//'), json.loads(body)['left_out']['P/sp.log']), (0, body.count('SMD(water)/M06-2X/def2-TZVP//'), 'left out by hand'))
+        self.assertEqual([x['label'] for x in json.loads(body)['sets'][0]['states']], ['R', 'TS'])
+        got = self.left_out(spec, 'R', 'P')
+        self.assertEqual(self.shown(got)[0], [[('TS', '0.0')]])
+        got = self.left_out(got[1]['spec'])
+        self.assertEqual(self.shown(got)[0], [[('R', '6.3'), ('TS', '25.1'), ('P', '0.0')]])
+        del got[1]['spec']['sets'][0]['reference']
+        got = self.ask('/api/paper', {'spec': got[1]['spec']})
+        self.assertEqual((got[1]['spec'], got[1]['sets'], got[1]['left']), (first['spec'], first['sets'], first['left']))
+
+    def test_whole_sets_that_the_window_leaves_out(self):
+        for folder in ('air', 'mid', 'water'):
+            for name, E, turn in (('R', -158., 180), ('P', -158.01, 60)):
+                gau(self.at(folder, name + '.log'), E, '# opt b3lyp/6-31g(d)', chain(turn))
+        first = got = self.ask('/api/paper', {'spec': {'folder': self.dir}})
+        self.assertEqual([g['at'] for g in got[1]['sets']], [0, 1, 2])
+        for out, at in ((['air/R', 'air/P'], [1, 2]), (['R', 'air/P', 'mid/P'], [2]), (['mid/R', 'mid/P'], [0, 2]), ([], [0, 1, 2])):
+            got = self.left_out(got[1]['spec'], *out)
+            self.assertEqual(got[0], 200, got[1])
+            self.assertEqual([g['at'] for g in got[1]['sets']], at)
+            self.assertEqual([g['name'] for g in got[1]['spec']['sets']], ['air', 'mid', 'water'])
+            self.assertEqual([g['name'] for g in got[1]['sets']], [('air', 'mid', 'water')[k] for k in at])
+        self.assertEqual(got[1]['spec'], first[1]['spec'])
+        self.assertEqual(self.left_out(got[1]['spec'], 'R', 'P')[0], 400)
+
+    def test_the_places_of_what_the_window_leaves_out(self):
+        """Molecules of a sum stand before the first sum that needs them, wherever that is."""
+        states = [{'label': 'A', 'E': -1}, {'label': 'B', 'E': -2}, {'label': 'A + B', 'sum': ['A', 'B']}, {'label': 'TS', 'E': -2.97}, {'label': 'C', 'E': -2.01}, {'label': 'A + C', 'sum': ['A', 'C']}]
+        got = first = self.ask('/api/paper', {'spec': {'energy': 'E', 'numbers_in': 'hartree', 'states': states}})
+        for out, rows in ((['B', 'A + B'], ['TS', 'A + C']), (['A', 'B', 'A + B', 'C', 'A + C'], ['TS']), (['C', 'A + C'], ['A + B', 'TS']), ([], ['A + B', 'TS', 'A + C'])):
+            got = self.left_out(got[1]['spec'], *out)
+            self.assertEqual([x for x, _ in self.shown(got)[0][0]], rows)
+            self.assertEqual([x['label'] for x in got[1]['spec']['sets'][0]['states']], ['A', 'B', 'A + B', 'TS', 'C', 'A + C'])
+        self.assertEqual(got[1]['spec'], first[1]['spec'])
+
+    def test_what_lacks_a_level_is_there_for_the_next_choice(self):
+        folder = self.lacking()
+        for name, E in (('R', -158.3), ('TS1', -158.25), ('TS2', -158.27), ('P', -158.31)):
+            gau(self.at(name + '_sp.log'), E, '# m062x/def2tzvp', chain(dict(R=180, TS1=120, TS2=90, P=60)[name]))
+        got = first = self.ask('/api/paper', {'spec': {'folder': folder, 'energy': 'E'}})
+        self.assertEqual([x for x, _ in self.shown(got)[0][0]], ['R', 'TS1', 'IM', 'TS2', 'P'])
+        for level, names, left in (('M06-2X/def2-TZVP', ['R', 'TS1', 'TS2', 'P'], [('IM.log', 'no energy at M06-2X/def2-TZVP')]), ('B3LYP/6-31G(d)', ['R', 'TS1', 'IM', 'TS2', 'P'], self.shown(first)[1])):
+            got[1]['spec']['sets'][0]['level'] = level
+            got = self.ask('/api/paper', {'spec': got[1]['spec']})
+            self.assertEqual([x for x, _ in self.shown(got)[0][0]], names)
+            self.assertEqual(self.shown(got)[1], left)
+        self.assertEqual(self.shown(got), self.shown(first))
 
     def test_folder_to_paper(self):
         status, got = self.ask('/api/paper', {'spec': {'folder': self.reaction()}})
@@ -3153,7 +3420,7 @@ class Interface(Reaction):
         rows = got['sets'][0]['states']
         self.assertEqual([(r['label'], r['value']) for r in rows], [('R', '0.0'), ('TS', '18.8'), ('P', '−6.3')])
         self.assertEqual([x['why'] for x in got['left']], ['stops before the end of the calculation'])
-        self.assertIn('18.8 kcal/mol', re.sub('<[^>]+>', '', self.page(got)))
+        self.assertIn('18.8 kcal/mol', re.sub('<[^>]+>', '', got['page']))
 
     def test_changes_made_in_the_browser(self):
         spec = self.ask('/api/paper', {'spec': {'folder': self.reaction()}})[1]['spec']
@@ -3162,7 +3429,7 @@ class Interface(Reaction):
         del spec['sets'][0]['states'][2]
         got = self.ask('/api/paper', {'spec': spec})[1]
         self.assertEqual([(r['label'], r['value']) for r in got['sets'][0]['states']], [('Reactant', '0.0'), ('TS', '78.8')])
-        page = self.page(got)
+        page = got['page']
         self.assertIn('A new title', page)
         self.assertIn('Reactant', page)
 
@@ -3192,6 +3459,32 @@ class Interface(Reaction):
         with open(path, 'rb') as f:
             return self.ask('/api/upload?name=' + urllib.parse.quote(name), f.read())
 
+    def test_links_that_lead_nowhere(self):
+        folder = self.reaction()
+        before = self.ask('/api/folder', {'path': folder})
+        try:
+            for name in ('0', '0.log', '0.json', 'R/0', 'R/0.log'):         # each points to itself
+                os.symlink(os.path.basename(name), os.path.join(folder, name))
+        except OSError:
+            self.skipTest('no links here')
+        self.assertEqual(self.ask('/api/folder', {'path': folder}), before)
+
+    def test_pasted_paths(self):
+        """Windows copies a path in quotes, the Mac one with spaces too; the path of a file means its folder."""
+        folder, odd = os.path.dirname(gau(self.at('my data', 'R.log'), -76.4)), self.at("it's")
+        os.makedirs(odd)
+        for given in ('"%s"' % folder, "'%s'" % folder, ' %s\n' % folder, folder + os.sep, os.path.join(folder, 'R.log'), '"%s"' % os.path.join(folder, 'R.log')):
+            self.assertEqual(self.ask('/api/folder', {'path': given})[1].get('path'), folder, given)
+        self.assertEqual(self.ask('/api/folder', {'path': odd})[1]['path'], odd)
+        status, got = self.ask('/api/folder', {'path': '"%s"' % self.at('none')})
+        self.assertEqual((status, got['error']), (400, 'Folder not found: ' + self.at('none')))
+
+    def test_the_other_drives_of_windows_are_above_the_top_folder(self):
+        top = os.path.abspath(os.sep)
+        with unittest.mock.patch.object(os, 'listdrives', lambda: ['C:\\', 'D:\\', 'E:\\'], create=True):
+            for place, want in ((top, [d for d in ('C:\\', 'D:\\', 'E:\\') if d != top]), (self.dir, [])):
+                self.assertEqual([f['path'] for f in qp.look(place)['folders'] if re.match(r'[A-Z]:.$', f['path'])], want)
+
     def test_files_from_another_computer(self):
         self.reaction()
         for name in ('R', 'TS', 'P'):
@@ -3199,7 +3492,9 @@ class Interface(Reaction):
                 self.assertEqual(self.upload('my reaction/%s/%s' % (name, x), self.at(name, x))[0], 200)
         got = self.ask('/api/paper', {'spec': {'uploaded': True}})[1]
         self.assertEqual([r['label'] for r in got['sets'][0]['states']], ['R', 'TS', 'P'])
-        self.assertEqual(got['name'], 'my reaction')
+        self.assertEqual((got['name'], got['place']), ('my reaction', ''))
+        got = self.ask('/api/paper', {'spec': got['spec'], 'options': {}})[1]              # after a reload of the page
+        self.assertEqual((got['name'], got['place']), ('my reaction', ''))
         status, data = self.ask('/api/export', {'kind': 'zip'}, raw=True)
         self.assertEqual(status, 200)
         with zipfile.ZipFile(io.BytesIO(data)) as z:
@@ -3207,6 +3502,71 @@ class Interface(Reaction):
             spec = json.loads(z.read(next(n for n in z.namelist() if n.endswith('paper.json'))))
         self.assertLessEqual({'paper.docx', 'paper.html', 'paper.json', 'numbers.csv', 'structures.xyz', 'figures/Figure_1.svg'}, names)
         self.assertEqual(spec['folder'], 'my reaction')
+
+    def test_files_that_come_at_the_same_time(self):
+        """The browser sends four at once, while the folders for them are only being made."""
+        path, wrong = gau(self.at('a.log'), -76.4), []
+
+        def send(first):
+            for n in range(first, 60, 4):
+                status, got = self.upload('all/%d/%d/%d.log' % (n // 8, n // 4, n), path)
+                if status != 200:
+                    wrong.append(got)
+        four = [threading.Thread(target=send, args=(k,)) for k in range(4)]
+        for t in four:
+            t.start()
+        for t in four:
+            t.join()
+        self.assertEqual(wrong, [])
+
+    def test_files_with_names_that_say_nothing(self):
+        """They come without a folder, so the structure is named after its formula."""
+        gau(self.at('opt.log'), -158., '# opt freq b3lyp/6-31g(d)', chain(180), ZPE=.13, dH=.14, dG=.1, freqs=(50., 900.))
+        gau(self.at('sp.log'), -158.3, '# m062x/def2tzvp', chain(180), nbf=99)
+        for files in (('opt.log',), ('opt.log', 'sp.log')):
+            batch = 'batch%d' % len(files)
+            for name in files:
+                with open(self.at(name), 'rb') as f:
+                    self.ask('/api/upload?batch=%s&name=%s' % (batch, name), f.read())
+            got = self.ask('/api/paper', {'spec': {'uploaded': batch}})[1]
+            self.assertEqual([r['label'] for r in got['sets'][0]['states']], ['C4H2'])
+            self.assertEqual((got['name'], got['place']), ('outputs', ''))
+            self.assertNotIn(batch, got['page'])
+
+    def test_the_place_of_uploads_is_not_shown(self):
+        self.ask('/api/upload?batch=one&name=a.log', b' Entering Gaussian System, Link 0=g16\n')
+        self.ask('/api/upload?batch=two&name=my%20reaction/a.log', b' Entering Gaussian System, Link 0=g16\n')
+        for batch, name in (('one', 'outputs'), ('two', 'my reaction')):
+            status, got = self.ask('/api/paper', {'spec': {'uploaded': batch}})
+            self.assertEqual(status, 400)
+            self.assertIn(name, got['error'])
+            self.assertNotIn(os.path.basename(self.server.folder), got['error'])
+
+    def test_a_wrong_input_changes_nothing(self):
+        def saved():
+            with zipfile.ZipFile(io.BytesIO(self.ask('/api/export', {'kind': 'zip'}, raw=True)[1])) as z:
+                return z.namelist(), [json.loads(z.read(x)) for x in z.namelist() if x.endswith('paper.json')][0]['folder']
+        self.ask('/api/paper', {'spec': {'folder': self.reaction()}})
+        self.ask('/api/upload?batch=one&name=a.log', b' Entering Gaussian System, Link 0=g16\n')
+        with unittest.mock.patch.object(qp, 'browser', lambda: ''):
+            before = saved()
+            for data in ({'spec': {'uploaded': 'one'}}, {'spec': {'uploaded': 'nothing'}}, {'spec': {'folder': self.at('nowhere')}}, {'spec': [1, 2]}, {'spec': 'text'}):
+                status, got = self.ask('/api/paper', data)
+                self.assertEqual((status, 'went wrong inside' in got['error']), (400, False), got)
+                self.assertEqual(saved(), before)
+
+    def test_a_page_that_is_closed_too_early(self):
+        """Nothing of this belongs into the terminal."""
+        self.reaction()
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            for head, body in (('POST /api/paper', json.dumps({'spec': {'folder': self.dir}})), ('POST /api/upload?name=a.log', 'x'), ('GET /?t=%s' % self.server.token, '')):
+                for size in (len(body), 9000):                      # gone before the answer, gone in the middle of the question
+                    with socket.create_connection(self.server.server_address) as s:
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+                        s.sendall(('%s HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Token: %s\r\nContent-Length: %d\r\n\r\n%s' % (head, self.server.token, size, body)).encode())
+            self.assertEqual(self.ask('/api/folder', {'path': self.dir})[0], 200)
+            time.sleep(.5)
+        self.assertEqual(said.getvalue(), '')
 
     def test_uploads_stay_in_their_own_folder(self):
         path = gau(self.at('a.log'), -76.4)
@@ -3220,6 +3580,32 @@ class Interface(Reaction):
         dot = qp.BLANK
         status, data = self.ask('/api/export', {'kind': 'docx', 'png': [dot, dot]}, raw=True)
         self.assertEqual((status, data[:2]), (200, b'PK'))
+
+    def test_pictures_that_the_page_could_not_draw(self):
+        """A browser may hand out nothing. Then the one of this computer draws them, and if there is none, the file is whole all the same."""
+        self.ask('/api/paper', {'spec': {'folder': self.reaction()}})
+        sign, blank = b'\x89PNG\r\n\x1a\n', base64.b64decode(qp.BLANK)
+        for png in (['', ''], [qp.BLANK, ''], ['AAAA', 'AAAA']):
+            for own, want in (([], {blank}), ([sign + b'1', sign + b'2'], {sign + b'1', sign + b'2'})):
+                with unittest.mock.patch.object(qp, 'browser', lambda: 'chrome' if own else ''), unittest.mock.patch.object(qp, 'pngs', lambda _: own):
+                    data = self.ask('/api/export', {'kind': 'docx', 'png': png}, raw=True)[1]
+                with zipfile.ZipFile(io.BytesIO(data)) as z:
+                    self.assertEqual({z.read(x) for x in z.namelist() if x.endswith('.png')}, want, png)
+                self.assertEqual('No PNG figures' in urllib.parse.unquote(self.head.get('X-Notes', '')), not own)
+
+    def test_every_page_takes_home_what_it_shows(self):
+        """A copy of a browser tab has the same name as the tab, and the program forgets the oldest of many tabs."""
+        def title(got):
+            data = json.loads(self.ask('/api/export', {'kind': 'json', 'n': got['n'], 'spec': got['spec']}, raw=True)[1])
+            return data['title']
+        one = self.ask('/api/paper', {'spec': {'folder': self.reaction(), 'title': 'One'}})[1]
+        two = self.ask('/api/paper', {'spec': dict(one['spec'], title='Two')})[1]
+        self.assertEqual([title(x) for x in (one, two, one, one, two)], ['One', 'Two', 'One', 'One', 'Two'])
+        self.server.tabs.clear()
+        self.ask('/api/paper', {'spec': dict(one['spec'], title='Three')})
+        self.assertEqual([title(x) for x in (one, two)], ['One', 'Two'])
+        self.server.tabs.clear()
+        self.assertEqual(title(two), 'Two')
 
     def test_the_page_prints_by_itself_when_the_browser_does_not_start(self):
         self.ask('/api/paper', {'spec': {'folder': self.reaction()}})
@@ -3256,7 +3642,7 @@ class Interface(Reaction):
         with open(file, 'w', encoding='utf-8') as f:
             json.dump(numbers, f)
         for source in (file, numbers):
-            got = self.ask('/api/paper', dict(qp.opening(source, {'unit': 'kJ/mol'}), new=True))[1]
+            got = self.ask('/api/paper', qp.opening(source, {'unit': 'kJ/mol'}))[1]
             self.assertEqual([s['value'] for s in got['sets'][0]['states']], ['0.0', '41.8', '−20.9'])
         folder = self.reaction()
         for source in (folder, {'files': [folder]}):
@@ -3270,6 +3656,52 @@ class Interface(Reaction):
         self.assertTrue(os.path.isdir(folder))
         self.server.close()
         self.assertFalse(os.path.exists(folder))
+
+    def test_the_start_does_not_wait_for_the_network(self):
+        """The name of this computer is not needed, and a Mac may take half a minute to find it."""
+        with unittest.mock.patch.object(socket, 'getfqdn') as slow:
+            qp.Server(0).server_close()
+        slow.assert_not_called()
+
+    def test_two_windows_at_the_same_time(self):
+        def start(*arguments):
+            program = subprocess.Popen([sys.executable, '-u', qp.__file__, '--gui', *arguments], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+            self.addCleanup(program.communicate)
+            self.addCleanup(program.kill)
+            return next((re.search(r':(\d+)/', x).group(1) for x in program.stdout if 'http://' in x), None), program
+        env = dict({k: v for k, v in os.environ.items() if k not in ('DISPLAY', 'WAYLAND_DISPLAY', 'SSH_CONNECTION')}, BROWSER=NO_BROWSER, TMPDIR=self.dir, TEMP=self.dir, TMP=self.dir)
+        ports = [start()[0], start()[0]]
+        self.assertNotIn(None, ports)
+        self.assertNotEqual(*ports)
+        port, program = start('--port', ports[0])               # a port that was asked for is not exchanged for another
+        self.assertEqual((port, program.wait(20)), (None, 2))
+
+    @unittest.skipIf(os.name == 'nt', 'Windows has no such signals')
+    def test_nothing_is_left_when_the_terminal_is_closed(self):
+        for name in ('SIGINT', 'SIGTERM', 'SIGHUP'):
+            place = self.at(name)
+            os.makedirs(place)
+            env = {k: v for k, v in os.environ.items() if k not in ('DISPLAY', 'WAYLAND_DISPLAY', 'SSH_CONNECTION')}
+            with subprocess.Popen([sys.executable, '-u', qp.__file__], stdout=subprocess.PIPE, text=True, env=dict(env, TMPDIR=place, BROWSER=NO_BROWSER)) as program:
+                next(x for x in program.stdout if 'Ctrl+C' in x)
+                self.assertEqual(len(os.listdir(place)), 1)
+                program.send_signal(getattr(signal, name))
+                program.communicate(timeout=20)
+            self.assertEqual((os.listdir(place), program.returncode), ([], 0), name)
+
+    def test_ctrl_c_works_as_before_when_the_window_is_done(self):
+        """For who opens the window from Python and goes on working there."""
+        before = [signal.getsignal(x) for x in (signal.SIGINT, signal.SIGTERM)]
+        with unittest.mock.patch.object(qp.Server, 'serve_forever', lambda server: signal.raise_signal(signal.SIGINT)), \
+                unittest.mock.patch.object(qp.webbrowser, 'open'), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(qp.serve(), 0)
+        self.assertEqual([signal.getsignal(x) for x in (signal.SIGINT, signal.SIGTERM)], before)
+
+    @unittest.skipUnless(os.name == 'nt', 'a terminal of Windows')
+    def test_nothing_is_left_when_the_window_of_the_terminal_is_closed(self):
+        ask = 'import os, qm2paper as qp; s = qp.Server(0)\nwith qp.end_with_the_terminal(s): print([(s.closed(k), os.path.isdir(s.folder)) for k in (0, 1, 2)])'
+        said = subprocess.run([sys.executable, '-c', ask], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=os.path.dirname(HERE)).stdout
+        self.assertEqual(said.strip(), '[(0, True), (0, True), (0, False)]')          # 2: the window is being closed
 
 
 if __name__ == '__main__':

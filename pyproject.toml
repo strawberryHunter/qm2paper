@@ -8,13 +8,11 @@ dynamic = ["version"]
 description = "Turns a folder of quantum chemistry outputs into a paper: figures, tables, methods, references, and the source line of every number"
 readme = "README.md"
 requires-python = ">=3.8"
-license = {text = "MIT"}
 keywords = ["quantum chemistry", "computational chemistry", "DFT", "Gaussian", "ORCA", "NWChem", "Psi4", "xTB"]
 classifiers = [
     "Environment :: Console",
     "Environment :: Web Environment",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Chemistry",

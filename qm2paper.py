@@ -34,7 +34,9 @@ import pathlib
 import re
 import secrets
 import shutil
+import signal
 import socket
+import socketserver
 import stat
 import struct
 import subprocess
@@ -52,7 +54,7 @@ from bisect import bisect_right
 from collections import Counter, namedtuple
 from html.parser import HTMLParser
 
-__version__ = '1.0.0'
+__version__ = '1.0.1'
 
 EH_KCAL = 627.5094740631          # CODATA 2018
 EH_KJ = 2625.4996394799
@@ -1752,8 +1754,9 @@ def names(jobs, root):
                 out[j] = stems[j], climb(folder)
             elif len(others) > 1:                                 # 'final.log' next to 'start.log' and 'TS.log'
                 out[j] = re.sub(ENDING, '', os.path.basename(j.file)), climb(folder)
-            else:
-                out[j] = os.path.basename(climb(folder)), root
+            else:                                                 # 'opt.log' in 'ethane' is ethane, and C2H6 in 'outputs'
+                top = os.path.basename(climb(folder))
+                out[j] = top if meaningful(top, levels) else j.formula or top, root
     for at, found in places.items():                              # 'Y8/TS1.log' is TS1 of Y8, even if nothing else is there
         for j in below[at]:
             out[j] = min(found, key=natural), climb(at)
@@ -1925,6 +1928,12 @@ class NoLevel(InputError):
         self.levels = set(levels)
 
 
+def geometry(states):
+    """The level that most of the structures were optimised at."""
+    made = [(level_key(s.core), [level_key(j) for j in s.jobs if j.opt]) for s in states]
+    return common([k if k in m else m[0] for k, m in made if m])[0]
+
+
 class Recipe:
     """The one way the energies of all states of a set are put together."""
 
@@ -1936,8 +1945,7 @@ class Recipe:
             for j in s.jobs:
                 have.setdefault(level_key(j), {}).setdefault(id(s), j)
         self.corr, _ = common([level_key(s.core) for s in pool if s.core.dG is not None or s.core.ZPE is not None])
-        made = [[level_key(j) for j in s.jobs if j.opt] for s in pool]               # the levels every structure was optimised at
-        self.geom = common([level_key(s.core) if level_key(s.core) in m else m[0] for s, m in zip(pool, made) if m])[0] or self.corr
+        self.geom = geometry(pool) or self.corr
         enough = {k: v for k, v in have.items() if len(v) == len(pool)} or {k: v for k, v in have.items() if 2 * len(v) > len(pool)}
         if not enough and have:
             enough = dict([max(have.items(), key=lambda x: len(x[1]))])
@@ -1971,6 +1979,7 @@ class Recipe:
         for s in others:
             for j in s.jobs:
                 have.setdefault(level_key(j), {}).setdefault(id(s), j)
+                self.sample.setdefault(level_key(j), j)
 
     def levels(self):
         return {k for k in (self.energy, self.corr, self.geom) + tuple(self.pair or ()) if k}
@@ -2129,7 +2138,7 @@ def reaction_order(states):
             ends[side].append(s)
             other.remove(s)
     if len(other) == len(states) - len(ts) == 2 and len(ts) < 2 and open_ends(states):
-        other.sort(key=lambda s: -s.value)                      # a reaction goes downhill, as far as anyone can tell
+        other.sort(key=lambda s: -(s.value or 0))               # a reaction goes downhill, as far as anyone can tell
     if other and not ends['start']:
         ends['start'] = [other.pop(0)]
     if other and not ends['end']:
@@ -2206,11 +2215,14 @@ class Set:
 
     def __init__(self, name, states):
         self.name, self.states, self.checks = name, states, []
+        self.whole = []                              # also those that lack the energy which is shown
         self.type = self.energy = 'auto'
         self.unit, self.T, self.reference, self.recipe, self.level = 'kcal/mol', None, None, None, ''
         self.temperatures = []                       # all that the frequency jobs of every state offer
         self.settled = False                         # whether states that are gone decided on the level
-        self.fixed = False                           # order given by the user
+        self.steady = True                           # whether all states would choose it again, now that the energy is known
+        self.fixed = False                           # order given by the input
+        self.found = False                           # which is the one that was found before: the window has nothing else in it yet
         self.quasi_harmonic = False
         self.standard_state, self.wanted, self.given, self.asked, self.remarks = '1 atm', '', (), None, {}
 
@@ -2445,6 +2457,13 @@ def able(states, energy):
     return states, 'E'
 
 
+def judges(basic, energy, level=''):
+    """(states without a number of their own, those of them that decide on the level, the kind of energy that these have)"""
+    free = [s for s in basic if not (s.typed if energy == 'auto' else energy in s.typed)] or basic
+    fit = [s for s in free if level and any(fits(j, level.split('//')[0]) for j in s.jobs)]
+    return (free,) + able(fit or free, energy)
+
+
 def missing(s, kind, recipe):
     """Why a state has no such energy."""
     c = s.core
@@ -2455,7 +2474,7 @@ def missing(s, kind, recipe):
 
 def evaluate(st, level=''):
     """Work out energies, order, populations and checks of a set. Returns what had to be left out."""
-    left, basic, every = [], st.basic(), [x for s in st.states for x in s.parts + [s]]
+    left, basic, first, every = [], st.basic(), st.states[:], [x for s in st.states for x in s.parts + [s]]
     handed(st.states)
     names_, auto = [s.label.lower() for s in st.states], st.type == 'auto'
     if auto:
@@ -2501,17 +2520,16 @@ def evaluate(st, level=''):
             if other:
                 s.jobs.remove(j)
                 left.append(Left(j.place, 'frequencies at ' + other, None))
+    everyone = basic[:]
     if basic:
         one_basis(basic)
-        free = [s for s in basic if not (s.typed if st.energy == 'auto' else st.energy in s.typed)] or basic
-        full, kind = able(free, st.energy)                      # these decide on the level
+        free, full, kind = judges(basic, st.energy, level)
         st.recipe = r = Recipe(full, level, basic)
-        st.level = r.text()
         st.checks += r.notes
         for s in basic[:]:
             why = r.apply(s)
             if why and s in free:
-                drop(s, why if s in full or s.core.freq else MISSING[kind])
+                drop(s, why if s in full or s.core.freq or kind == 'E' else MISSING[kind])
         for key in {s.key for s in basic}:                     # one basis set size per composition
             sizes = {id(s): r.have[r.energy][id(s)].nbf for s in free if s.key == key and s in basic}
             usual, _ = common([n for n in sizes.values() if n])
@@ -2571,21 +2589,28 @@ def evaluate(st, level=''):
                 drop(x, missing(x, st.energy, st.recipe))
             else:
                 raise InputError('%s has no %s.' % (s.label, st.energy))
+    if st.recipe:
+        r.geom = geometry([s for s in full if s in basic]) or r.corr                 # of those that stay
+        st.level = r.text()
     if not st.states:
         return left
 
     if auto and len(st.states) == 1:
         st.type = 'single'
-    if not st.fixed:
-        if st.type == 'reaction':
-            st.states = reaction_order(st.states)
-            if open_ends(st.states):
-                st.checks.append('The names do not say which side is the reactant. %s was taken%s.' % (
-                    st.states[0].label, ' because it is higher in energy' if len(st.states) - sum(bool(s.ts) for s in st.states) == 2 and st.states[0].value > st.states[-1].value else ''))
-        elif st.type in ALIKE:
-            st.states.sort(key=lambda s: s.value)
-        else:
-            st.states.sort(key=lambda s: natural(s.label))
+    if st.type == 'reaction' and not st.fixed:
+        st.states = reaction_order(st.states)
+    elif st.type in ALIKE and (st.found or not st.fixed):
+        st.states.sort(key=lambda s: s.value)
+    elif not st.fixed:
+        st.states.sort(key=lambda s: natural(s.label))
+    if st.type == 'reaction' and (st.found or not st.fixed) and open_ends(st.states):
+        st.checks.append('The names do not say which side is the reactant. %s was taken%s.' % (
+            st.states[0].label, ' because it is higher in energy' if len(st.states) - sum(bool(s.ts) for s in st.states) == 2 and st.states[0].value > st.states[-1].value else ''))
+    st.whole = first if st.fixed else st.states[:]
+    order = reaction_order(first) if st.type == 'reaction' else st.states + [s for s in first if s not in st.states]
+    for k, s in enumerate(order):                               # what was left out, each after the one that it follows
+        if s not in st.whole:
+            st.whole.insert(st.whole.index(order[k - 1]) + 1 if k else 0, s)
 
     factor, ref, st.asked = UNITS[st.unit], zero_of(st, st.states), st.reference
     if st.type in ('reaction',) + ALIKE:
@@ -2618,6 +2643,8 @@ def evaluate(st, level=''):
     if kept and not level:                                      # a paper of these states alone would take another level: its input has to name this one
         then = Recipe(kept, '', st.basic())
         st.settled = (then.energy, then.pair) != (r.energy, r.pair)
+        then = Recipe(judges(everyone, st.energy)[1], '', everyone)
+        st.steady = (then.energy, then.pair) == (r.energy, r.pair)
     return left
 
 
@@ -2987,7 +3014,9 @@ def build(p, reader):
 
     if listed_:
         p.sets = [listed_set(g, list(own.values()) + pools.get(g.get('level', ''), []), own, p) for g in listed_]
-        known = {os.path.normpath(os.path.join(root, k)): v for k, v in (spec.get('left_out') or {}).items()}
+        now = {g.energy for g in p.sets}                        # that something lacks another energy is no reason
+        past = set() if 'auto' in now else {v for k, v in MISSING.items() if k not in now}
+        known = {os.path.normpath(os.path.join(root, k)): v for k, v in (spec.get('left_out') or {}).items() if v not in past}
         used = {j.place for g in p.sets for s in g.basic() for j in s.jobs}
         idle = {j.place for s in pool for j in s.jobs} - used
         p.left = [l for l in p.left if l.file not in idle]
@@ -3061,7 +3090,7 @@ def listed_set(d, pool, own, p):
     if twice:
         raise InputError('Two states are called "%s".' % twice[0])
     g = Set(d.get('name') or '', [])
-    g.fixed, g.given, g.remarks = True, [k for k in d if k not in ('states', 'name', 'doubt')], remarks(d)
+    g.fixed, g.found, g.given, g.remarks = True, ORDER in d, [k for k in d if k not in ('states', 'name', 'doubt')], remarks(d)
     g.checks += [d['doubt']] if 'doubt' in d else []
     for k in ('type', 'energy', 'unit', 'reference', 'standard_state', 'quasi_harmonic'):
         if d.get(k):
@@ -4098,8 +4127,8 @@ h3{font-size:9.2pt;margin:8pt 0 2pt;break-after:avoid}
 p{margin:0 0 5pt;text-align:justify;hyphens:auto;orphans:2;widows:2}
 sup,sub{font-size:72%;line-height:0}
 figure,.tab{margin:7pt 0 9pt;break-inside:avoid}
-.wide{column-span:all}
 .si .tab,.tab.long{break-inside:auto}
+@supports (-webkit-nbsp-mode:space){.cols>:last-child{margin-bottom:0;padding-bottom:9pt}} /* Safari: a margin at the end leaves the second column half empty */
 svg{display:block;max-width:100%;height:auto;margin:0 auto}
 figcaption,.cap{font-size:8pt;line-height:1.32;margin:5pt 0 0}
 .cap{margin:0 0 3pt;break-after:avoid}
@@ -4120,8 +4149,10 @@ a{color:inherit;text-decoration:none}
 .si{break-before:page}
 .si table{font-size:7.2pt}
 .xyz{column-count:3;column-gap:5mm;font-size:6.6pt;line-height:1.28}
-.xyz pre{font:inherit;font-variant-numeric:tabular-nums;margin:0 0 7pt;tab-size:9ch;white-space:pre}
-.xyz b{display:block;break-after:avoid}
+.xyz pre{font:inherit;font-variant-numeric:tabular-nums;margin:0;tab-size:9ch;white-space:pre}
+.xyz b{display:block}
+.xyz span{display:block;break-inside:avoid}
+.xyz span:last-child{padding-bottom:7pt}
 #from{position:absolute;z-index:9;max-width:min(520px,92vw);background:#fff;border:1px solid var(--hair);border-radius:6px;box-shadow:0 6px 22px rgba(0,0,0,.14);
 padding:9px 12px;font:12px/1.45 Arial,Helvetica,sans-serif;text-align:left}
 #from[hidden]{display:none}
@@ -4145,8 +4176,8 @@ function line(tag,text){var e=document.createElement(tag);e.textContent=text;ret
 function open(el){var d=data[el.dataset.k],r=el.getBoundingClientRect();box.textContent='';
 box.appendChild(line('b',d.value+(d.how?'  =  '+d.how:'')));
 var file='';d.from.forEach(function(f){if(f[0]!==file)box.appendChild(line('div',file=f[0]));var e=line('p','');if(f[1])e.appendChild(line('i',f[1]));e.appendChild(line('code',f[2]));box.appendChild(e)});
-box.hidden=false;box.style.left=box.style.top=0;var o=box.getBoundingClientRect(),z=o.width/box.offsetWidth||1,x=Math.max(8,Math.min(r.left,innerWidth-o.width-12)),
-y=r.bottom+o.height+12<innerHeight?r.bottom+7:Math.max(8,r.top-o.height-7);box.style.left=(x-o.left)/z+'px';box.style.top=(y-o.top)/z+'px'}
+box.hidden=false;box.style.left=box.style.top=0;var page=document.documentElement,w=box.offsetWidth,h=box.offsetHeight;
+box.style.left=scrollX+Math.max(8,Math.min(r.left,page.clientWidth-w-12))+'px';box.style.top=scrollY+(r.bottom+h+12<page.clientHeight?r.bottom+7:Math.max(8,r.top-h-7))+'px'}
 var kept=null;
 document.addEventListener('mouseover',function(e){var t=e.target.closest('[data-k]');if(t&&!kept)open(t);else if(!t&&!kept&&!box.contains(e.target))box.hidden=true});
 document.addEventListener('click',function(e){var t=e.target.closest('[data-k]');if(t){open(t);kept=t}else if(!box.contains(e.target)){kept=null;box.hidden=true}});
@@ -4206,17 +4237,22 @@ def table_html(b):
 
 
 def render_html(d):
-    out, title = [], next(b[1] for b in d.blocks if b[0] == 'title')
+    out, title, columns = [], next(b[1] for b in d.blocks if b[0] == 'title'), False
     for b in d.blocks:
         k = b[0]
+        across = columns and (k == 'fig' and b[2].wide or k == 'tab' and b[6])
+        if across:                                              # a pause of the columns: Safari draws twice what follows a "column-span"
+            out.append('</div>')
         if k == 'title':
             out.append('<h1>%s</h1>' % rich(b[1]))
         elif k in ('authors', 'affiliation'):
             out.append('<p class="%s">%s</p>' % (k, rich(b[1])))
         elif k == 'abstract':
             out.append('<div class="abstract"><b>Abstract</b>%s</div><div class="cols">' % rich(b[1]))
+            columns = True
         elif k == 'si':
             out.append('</div><section class="si"><h1>%s</h1>' % rich(b[1]))
+            columns = False
         elif k in ('h1', 'h2'):
             out.append('<h%d>%s</h%d>' % (int(k[1]) + 1, rich(b[1]), int(k[1]) + 1))
         elif k == 'p':
@@ -4230,13 +4266,19 @@ def render_html(d):
         elif k == 'refs':
             out.append('<ol>%s</ol>' % ''.join('<li id="r%d">%s</li>' % (n, re.sub(r'(https://doi\.org/\S+)', r'<a href="\1" target="_blank" rel="noopener">\1</a>', rich(x))) for n, x in enumerate(b[1], 1)))
         elif k == 'xyz':
-            out.append('<div class="xyz">%s</div>' % ''.join('<pre><b>%s</b>%s</pre>' % (
-                html.escape(name), '\n'.join('\t'.join([a[0]] + [place(x) for x in a[1:]]) for a in atoms)) for name, _, atoms in b[1]))
+            out.append('<div class="xyz">')
+            for name, _, atoms in b[1]:                         # the name stays with the first atoms, the gap with the last one: Safari takes a margin to the next column
+                lines = ['\t'.join([a[0]] + [place(x) for x in a[1:]]) + '\n' for a in atoms]
+                out[-1] += '<pre><span><b>%s</b>%s</span>%s%s</pre>' % (html.escape(name), ''.join(lines[:3]), ''.join(lines[3:-1]), ''.join('<span>%s</span>' % x for x in lines[3:][-1:]))
+            out[-1] += '</div>'
+        if across:
+            out.append('<div class="cols">')
+    out.append('</div>' if columns else '</section>')
     sources = json.dumps(source_list(d), ensure_ascii=False).replace('</', '<\\/')
     return ('<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            '<meta name="generator" content="QM2Paper %s"><title>%s</title><style>%s</style></head><body><main>%s</section></main><div id="from" hidden></div>'
+            '<meta name="generator" content="QM2Paper %s"><title>%s</title><style>%s</style></head><body><main>%s</main><div id="from" hidden></div>'
             '<script type="application/json" id="sources">%s</script><script>%s</script></body></html>\n' % (
-                __version__, html.escape(unmarked(plain(title))), STYLE, '\n'.join(out), sources, SCRIPT))
+                __version__, html.escape(unmarked(plain(title))), STYLE, '\n'.join(out).replace('<div class="cols">\n</div>', ''), sources, SCRIPT))
 
 
 # ---------------------------------------------------------------- files out
@@ -4285,6 +4327,7 @@ def as_written(folder):
 
 
 SUMS = '// files as written'                                    # in paper.json, to see later which files somebody has worked on
+ORDER = '//order as found'                                      # in the input of the window, until somebody moves a state
 
 
 def write(p, d, folder='', formats=(), pictures=(), place=''):
@@ -4400,11 +4443,14 @@ def relative_path(path, start):
 
 def remarks(d):
     """The notes in an input: keys that begin with //."""
-    return {k: v for k, v in d.items() if k.startswith('//') and k != SUMS}
+    return {k: v for k, v in d.items() if k.startswith('//') and k not in (SUMS, ORDER)}
 
 
-def as_input(p, place, sums=''):
-    """The input that gives this paper again, with every name written out so that it can be changed. place is the text for "folder", sums for the last line."""
+def as_input(p, place, sums='', whole=False):
+    """The input that gives this paper again, with every name written out so that it can be changed. place is the text for "folder", sums for the last line.
+
+    whole: with the states that lack the energy or the level that is shown. The window offers others, which they may have.
+    """
     spec, body = p.spec, remarks(p.spec)
     for k in ('title', 'authors', 'affiliation', 'abstract', 'introduction', 'discussion', 'conclusion', 'acknowledgments'):
         body[k] = spec.get(k) or (small(auto_title(p)) if k == 'title' else '')
@@ -4420,14 +4466,16 @@ def as_input(p, place, sums=''):
             x['temperature'] = g.T
         if g.asked:
             x['reference'] = g.reference
-        if g.wanted or g.settled:
+        if g.wanted or (not g.steady if whole else g.settled):
             x['level'] = g.wanted or g.level
+        if whole and (g.found or not g.fixed):
+            x[ORDER] = True
         if g.quasi_harmonic:
             x['quasi_harmonic'] = True
         if g.standard_state != '1 atm':
             x['standard_state'] = g.standard_state
         x['states'], done = [], set()
-        for s in [y for s in g.states for y in s.parts + [s]]:
+        for s in [y for s in (g.whole if whole else g.states) for y in s.parts + [s]]:
             if s.label in done:
                 continue
             done.add(s.label)
@@ -4435,7 +4483,7 @@ def as_input(p, place, sums=''):
             if s.parts:
                 y['sum'] = [z.label for z in s.parts]
             elif s.jobs:
-                y['files'] = [relative_path(f, p.root) for f in (dict.fromkeys(j.place for j in s.jobs) if g.settled else s.files)]
+                y['files'] = [relative_path(f, p.root) for f in (dict.fromkeys(j.place for j in s.jobs) if g.settled and not whole else s.files)]
             y.update({k: float(v) if v.unit == x['numbers_in'] else '%s %s' % (plain_number(v), v.unit) for k, v in s.numbers.items()})
             if s.weight != 1:
                 y['degeneracy'] = s.weight
@@ -4570,9 +4618,11 @@ def pdf(page):
 
 
 # Drawn by the browser: an SVG as a PNG of the given resolution.
-TO_PNG = '''async function toPng(svg,dpi){const im=new Image();im.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg);await im.decode();
+TO_PNG = '''async function toPng(svg,dpi){try{const im=new Image();im.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg);await im.decode();
 const v=svg.match(/viewBox="0 0 ([\\d.]+) ([\\d.]+)"/),c=document.createElement('canvas');c.width=Math.round(v[1]*dpi/72);c.height=Math.round(v[2]*dpi/72);
-const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);g.drawImage(im,0,0,c.width,c.height);return c.toDataURL('image/png').split(',')[1]}'''
+const g=c.getContext('2d',{willReadFrequently:true}); // Safari without graphics gives nothing back otherwise
+g.fillStyle='#37c';g.fillRect(0,0,1,1);const p=g.getImageData(0,0,1,1).data;if(Math.hypot(p[0]-51,p[1]-119,p[2]-204)>30)return ''; // some browsers hide what was drawn
+g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);g.drawImage(im,0,0,c.width,c.height);return c.toDataURL('image/png').split(',')[1]||''}catch(e){return ''}}'''
 
 
 def pngs(pictures):
@@ -4580,9 +4630,10 @@ def pngs(pictures):
             'for(const s of JSON.parse(document.getElementById("in").textContent))out.push(await toPng(s,%d));document.body.textContent="PNG:"+out.join(" ")+":END"})()</script>') % (
                 json.dumps([clean(x) for x in pictures]).replace('</', '<\\/'), TO_PNG, DPI)
     m = re.search(rb'PNG:([\w+/= ]*):END', browse(page, '--virtual-time-budget=60000', '--dump-dom'))
-    if not m:
+    drawn = [sized(base64.b64decode(x)) for x in m.group(1).split()] if m else []
+    if len(drawn) < len(pictures):
         raise BrowserError('%s drew nothing.' % os.path.basename(browser()))
-    return [sized(base64.b64decode(x)) for x in m.group(1).split()]
+    return drawn
 
 
 def sized(png, dpi=DPI):
@@ -4785,10 +4836,22 @@ LOOKS_LIKE_OUTPUT = re.compile(r'(?i)\.(log|out|output|txt|dat)(\.gz)?$')
 
 def look(path):
     """What is in a folder: subfolders with the number of outputs in them, and inputs written earlier."""
-    path = os.path.abspath(os.path.expanduser(path or '.'))
-    if not os.path.isdir(path):
+    given = path or '.'
+    for path in (given, re.sub(r'''^\s*(["']?)(.*?)\1\s*$''', r'\2', given)):     # as it is, or without the quotes of a copied path
+        path = os.path.abspath(os.path.expanduser(path))
+        if os.path.isfile(path):
+            path = os.path.dirname(path)
+        if os.path.isdir(path):
+            break
+    else:
         raise InputError('Folder not found: %s' % path)
     end = time.monotonic() + .8                                 # slow disks: names first, numbers as far as they come
+
+    def is_(kind, e):
+        try:
+            return getattr(e, 'is_' + kind)()
+        except OSError:                                         # a link to itself, or to a disk that is gone
+            return False
 
     def outputs(folder, deeper=True):
         n = 0
@@ -4796,8 +4859,8 @@ def look(path):
             with os.scandir(folder) as entries:
                 for e in entries:
                     if LOOKS_LIKE_OUTPUT.search(e.name):
-                        n += e.is_file()
-                    elif deeper and e.name[0] != '.' and e.is_dir() and time.monotonic() < end:
+                        n += is_('file', e)
+                    elif deeper and e.name[0] != '.' and is_('dir', e) and time.monotonic() < end:
                         n += outputs(e.path, False)
         except OSError:
             pass
@@ -4808,21 +4871,66 @@ def look(path):
     except OSError as e:
         raise InputError('%s cannot be opened: %s' % (path, e.strerror))
     up = os.path.dirname(path)
+    drives = [d for d in getattr(os, 'listdrives', list)() if d != path] if up == path else []     # Windows, Python 3.12 and newer
     return {'path': path, 'parent': up if up != path else '', 'outputs': outputs(path),
-            'folders': [{'name': e.name, 'path': e.path, 'outputs': outputs(e.path) if time.monotonic() < end else None}
-                        for e in entries if e.name[0] != '.' and e.is_dir()],
-            'inputs': [{'name': e.name, 'path': e.path} for e in entries if e.name.endswith('.json') and e.is_file()][:20]}
+            'folders': [{'name': d, 'path': d, 'outputs': None} for d in drives] +
+                       [{'name': e.name, 'path': e.path, 'outputs': outputs(e.path) if time.monotonic() < end else None}
+                         for e in entries if e.name[0] != '.' and is_('dir', e)],
+            'inputs': [{'name': e.name, 'path': e.path} for e in entries if e.name.endswith('.json') and is_('file', e)][:20]}
+
+
+BY_HAND, PLACE = 'left out by hand', '//place in the window'
+
+
+def unused(g):
+    """The states of a set that were left out in the window. They stay in its input, in their places and with a mark."""
+    states = g.get('states') if isinstance(g, dict) else None
+    return [x for x in states if isinstance(x, dict) and x.get('unused') is True] if isinstance(states, list) else []
+
+
+def without_unused(spec):
+    """An input of the window without the states that were left out there."""
+    sets, files = [], {}
+    for k, g in enumerate(spec['sets']):
+        out = unused(g)
+        states = [x for x in g['states'] if x not in out]
+        files.update({f: BY_HAND for x in out for f in x.get('files', ())})
+        if states:
+            sets.append(dict(g, states=states, **{PLACE: k}))
+            if g.get('reference') in {x['label'] for x in out} - {x['label'] for x in states}:
+                del sets[-1]['reference']
+    if not sets:
+        raise InputError('Every state was left out.')
+    return dict(spec, sets=sets, left_out=dict(spec.get('left_out') or {}, **files))
+
+
+def with_unused(spec, before, places):
+    """The input that was worked out, with everything that was in it before. places: which set of before each one is."""
+    sets = before['sets'][:]
+    for k, g in zip(places, spec['sets']):
+        new = {x['label']: x for x in g['states']}
+        g['states'] = [x if x in unused(sets[k]) else new[x['label']] for x in sets[k]['states']]
+        sets[k] = g if 'reference' in g or 'reference' not in sets[k] else dict(g, reference=sets[k]['reference'])
+    return dict(spec, sets=sets)
+
+
+def choices(g):
+    """(energies, levels) that can be asked for. A state with outputs that lacks one is left out then, but a number that nobody typed in would be missing."""
+    have = {a: [s for s in g.whole if getattr(s, a) is not None] for a in ENERGIES}
+    energies = [a for a, x in have.items() if all(s in x for s in g.states) or len(x) > 1 and all(s in x or s.jobs or s.parts for s in g.whole)]
+    r, part = g.recipe, {'G': 'dG', 'H': 'dH', 'E0': 'ZPE'}.get(g.energy, 'E')
+    can = {id(x) for s in g.whole for x in s.parts or [s] if x.jobs and g.energy not in x.typed and getattr(x.core, part) is not None}
+    return energies, sorted({level_text(j) for k, j in r.sample.items() if can & set(r.have[k])}) if r else []
 
 
 def view(p):
     """A project as the interface shows it."""
     sets = []
     for g in p.sets:
-        k, r = decimals(g) if g.states[0].dE is not None else 6, g.recipe
+        k, r, (energies, levels) = decimals(g) if g.states[0].dE is not None else 6, g.recipe, choices(g)
         sets.append({
             'name': g.name, 'type': g.type, 'energy': g.energy, 'unit': g.unit, 'reference': g.reference, 'level': g.level, 'temperature': g.T, 'temperatures': g.temperatures,
-            'energies': [a for a in ENERGIES if all(getattr(s, a) is not None for s in g.states)],
-            'levels': sorted({level_text(j) for j in r.sample.values()}) if r else [], 'chosen': level_text(r.sample[r.energy]) if r else '',
+            'energies': energies, 'levels': levels, 'chosen': level_text(r.sample[r.energy]) if r else '',
             'frequencies': any(s.freqs for s in g.basic()), 'quasi_harmonic': g.quasi_harmonic, 'standard_state': g.standard_state, 'checks': g.checks,
             'states': [{'label': s.label, 'value': show(s.dE if s.dE is not None else s.value, k), 'share': '' if s.share is None else percent(s.share), 'parts': [x.label for x in s.parts],
                         'files': list(dict.fromkeys(place_of(Src(j.place, 0, ''), p) for x in s.parts or [s] for j in x.jobs))} for s in g.states]})
@@ -4835,7 +4943,7 @@ class Tab:
 
     def __init__(self):
         self.project = self.doc = None
-        self.n, self.name, self.page, self.uploaded = 0, '', '', False
+        self.n, self.name = 0, ''
         self.reader, self.lock = Reader(), threading.Lock()
 
 
@@ -4843,20 +4951,44 @@ class Server(http.server.ThreadingHTTPServer):
     """Listens on this computer only, and every address carries a secret, so that other people on a shared machine stay out."""
     daemon_threads = True
     allow_reuse_address = os.name != 'nt'                       # Windows would let two programs share the port
+    folder = once = ''
 
     def __init__(self, port=8765, start=None):
         super().__init__(('127.0.0.1', port), Handler)
         self.token, self.tabs, self.folder = secrets.token_urlsafe(16), {}, tempfile.mkdtemp(prefix='qm2paper-')
+        self.papers = itertools.count(1)                        # every paper that is shown has a number
         self.start = start or {'path': os.getcwd()}
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)                # HTTPServer would ask the network for the name of this computer, half a minute on a Mac
+        self.server_name, self.server_port = self.server_address
 
     @property
     def address(self):
         return 'http://127.0.0.1:%d/?t=%s' % (self.server_address[1], self.token)
 
+    def invitation(self):
+        """An address for the command that starts a browser. Everybody on this computer can see it there, so it is good for one visit only."""
+        self.once = secrets.token_urlsafe(16)
+        return 'http://127.0.0.1:%d/?once=%s' % (self.server_address[1], self.once)
+
+    def server_close(self):
+        super().server_close()
+        if self.folder:                                         # none yet if the port is in use
+            shutil.rmtree(self.folder, ignore_errors=True)
+
     def close(self):
+        """Stop it from another thread."""
         self.shutdown()
         self.server_close()
-        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], ConnectionError):  # a page that was closed is no error
+            super().handle_error(request, client_address)
+
+    def private(self, path):
+        """Whether it is in the folder of the uploads, which means nothing to anybody else."""
+        return str(path).startswith(self.folder + os.sep)
 
     def tab(self, name):
         name = re.sub(r'\W', '', name)[:40]
@@ -4883,35 +5015,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def allowed(self, token):
+    def allowed(self, given, secret):
         host = re.sub(r':\d+$', '', self.headers.get('Host', ''))
-        if host in ('127.0.0.1', 'localhost', '[::1]') and secrets.compare_digest(token.encode(), self.server.token.encode()):
+        if host in ('127.0.0.1', 'localhost', '[::1]') and secret and secrets.compare_digest(given.encode(), secret.encode()):
             return True
         self.close_connection = True
-        self.answer(403, 'Open the address that qm2paper printed in the terminal.', 'text/plain; charset=utf-8')
+        if self.command == 'POST':
+            self.answer(403, {'error': 'This page belongs to an earlier start of qm2paper. Open the address it printed in the terminal.'})
+        else:
+            self.answer(403, 'Open the address that qm2paper printed in the terminal.', 'text/plain; charset=utf-8')
         return False
 
     def do_GET(self):
         url = urllib.parse.urlsplit(self.path)
         query = dict(urllib.parse.parse_qsl(url.query))
-        if not self.allowed(query.get('t', '')):
+        if 'once' in query:
+            if self.allowed(query['once'], self.server.once):
+                self.server.once = ''
+                self.answer(302, '', 'text/plain', Location='/?t=' + self.server.token)
             return
-        policy = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; connect-src 'self'; frame-src 'self'; frame-ancestors 'self'; base-uri 'none'"
+        if not self.allowed(query.get('t', ''), self.server.token):
+            return
+        policy = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; connect-src 'self'; base-uri 'none'"       # it may stand in a frame, as in the preview of VS Code: nobody else knows the token
         if url.path == '/':
             facts = {'token': self.server.token, 'start': self.server.start, 'host': socket.gethostname(), 'marks': [w.decode() for w, _ in READERS + UNREAD],
                      'example': EXAMPLE if os.path.isdir(EXAMPLE) else '', 'units': list(UNITS)}
             page = WINDOW.replace('/*FACTS*/', json.dumps(facts).replace('</', '<\\/')).replace('/*TO_PNG*/', TO_PNG)
             self.answer(200, page, 'text/html; charset=utf-8', Content_Security_Policy=policy)
-        elif url.path == '/paper':
-            _, tab = self.server.tab(query.get('tab', ''))
-            self.answer(200, tab.page or ' ', 'text/html; charset=utf-8', Content_Security_Policy=policy)
         else:
             self.answer(404, 'Not found', 'text/plain')
 
     def do_POST(self):
         url = urllib.parse.urlsplit(self.path)
         query = dict(urllib.parse.parse_qsl(url.query))
-        if not self.allowed(self.headers.get('X-Token', '')):
+        if not self.allowed(self.headers.get('X-Token', ''), self.server.token):
             return
         size, action = int(self.headers.get('Content-Length') or 0), url.path.rpartition('/')[2]
         try:
@@ -4919,7 +5056,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.answer(200, self.upload(query, size))
             if size > 2 ** 28:
                 raise InputError('Too much data.')
-            data = json.loads(self.rfile.read(size) or b'{}')
+            body = self.rfile.read(size)
+            if len(body) < size:
+                raise ConnectionError
+            data = json.loads(body or b'{}')
             name, tab = self.server.tab(self.headers.get('X-Tab', ''))
             if action == 'progress':
                 self.answer(200, {'done': tab.reader.done, 'total': tab.reader.total})
@@ -4930,11 +5070,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.answer(200, self.paper(name, tab, data))
             elif action == 'export':
                 with tab.lock:
-                    self.answer(200, self.export(tab, data), 'application/octet-stream', X_Notes=urllib.parse.quote(' '.join(tab.project.notes)))
+                    self.answer(200, self.export(name, tab, data), 'application/octet-stream', X_Notes=urllib.parse.quote(' '.join(tab.project.notes)))
             else:
                 self.answer(404, {'error': 'Not found'})
         except (InputError, BrowserError) as e:
             self.answer(400, {'error': str(e), 'print': isinstance(e, BrowserError)})      # print: the page can still print by itself
+        except ConnectionError:
+            raise
         except Exception as e:
             traceback.print_exc()
             self.answer(500, {'error': 'This went wrong inside qm2paper: %s: %s' % (type(e).__name__, e)})
@@ -4942,10 +5084,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def upload(self, query, size):
         """A file from another computer. It lands in a private folder that is deleted at the end."""
         name, _ = self.server.tab(self.headers.get('X-Tab', ''))
-        root = os.path.join(self.server.folder, name or '0', re.sub(r'\W', '', query.get('batch', '0')) or '0')
+        root = os.path.join(self.server.folder, name or '0', re.sub(r'\W', '', query.get('batch', '0')) or '0', 'outputs')
         parts = [re.sub(r'[<>:"|?*\x00-\x1f]', '_', x) for x in re.split(r'[\\/]+', query.get('name', '')) if x not in ('', '.', '..')] or ['file']
-        path = os.path.join(root, *parts)
-        if os.path.commonpath([os.path.realpath(root), os.path.realpath(path)]) != os.path.realpath(root):
+        root = os.path.abspath(root)                            # not realpath: on Windows its answer changes while another file makes the folder
+        path = os.path.abspath(os.path.join(root, *parts))
+        if not path.startswith(root + os.sep):
             raise InputError('This name is not possible: %s' % query.get('name', ''))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, 'wb') as f:
@@ -4958,37 +5101,58 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return {'path': path}
 
     def paper(self, name, tab, data):
-        """Work the input out and keep the result for the preview and the downloads."""
-        spec = dict(data.get('spec') or {})
+        """Work the input out and keep the result for the preview and the downloads. If the input is wrong, the last one stays."""
+        spec = data.get('spec') or {}
+        if not isinstance(spec, dict):
+            raise InputError('The input is not a JSON object like {"folder": "..."}.')
+        spec = dict(spec)
         batch = spec.pop('uploaded', None)
         if batch:
-            folder = os.path.join(self.server.folder, name, re.sub(r'\W', '', str(batch)) if batch is not True else '0')
+            folder = os.path.join(self.server.folder, name, re.sub(r'\W', '', str(batch)) if batch is not True else '0', 'outputs')
             inside = os.listdir(folder) if os.path.isdir(folder) else []
             if not inside:
                 raise InputError('No output of a program that qm2paper knows was found in there.')
             single = len(inside) == 1 and os.path.isdir(os.path.join(folder, inside[0]))
             spec['folder'] = os.path.join(folder, inside[0]) if single else folder
-            tab.uploaded, tab.name = True, inside[0] if single else 'outputs'
-        elif data.get('new'):
-            tab.uploaded, tab.name = False, ''
-        p = load(data['json'] if data.get('json') else spec, reader=tab.reader, **data.get('options') or {})
+        before = spec if isinstance(spec.get('sets'), list) and any(map(unused, spec['sets'])) else None
+        if before:
+            spec = without_unused(spec)
+        try:
+            p = load(data['json'] if data.get('json') else spec, reader=tab.reader, **data.get('options') or {})
+        except InputError as e:
+            if self.server.private(spec.get('folder')):
+                e.args = str(e).replace(spec['folder'], os.path.basename(spec['folder'])),
+            raise
+        places = [g.remarks.pop(PLACE, k) for k, g in enumerate(p.sets)]
         d = compose(p)
-        tab.project, tab.doc, tab.page, tab.n = p, d, d.html(), tab.n + 1
-        tab.name = tab.name if tab.uploaded else os.path.basename(p.root) if p.files else 'numbers'
-        return dict(view(p), n=tab.n, name=tab.name, place='' if tab.uploaded or not p.files else p.root, pdf=bool(browser()),
-                    spec=json.loads(as_input(p, p.root)))
+        tab.project, tab.doc, tab.n = p, d, next(self.server.papers)
+        tab.name = os.path.basename(p.root) if p.files else 'numbers'
+        shown, spec = view(p), json.loads(as_input(p, p.root, whole=True))
+        for g, k in zip(shown['sets'], places):
+            g['at'] = k
+        if before:
+            files = {file_of(f) for g in before['sets'] for x in unused(g) for f in x.get('files', ())}
+            shown['left'] = [x for x, l in zip(shown['left'], p.left) if l.why != BY_HAND or relative_path(file_of(l.file), p.root) not in files]
+            spec = with_unused(spec, before, places)
+        return dict(shown, n=tab.n, page=d.html(), name=tab.name, place='' if self.server.private(p.root) or not p.files else p.root, pdf=bool(browser()), spec=spec)
 
-    def export(self, tab, data):
+    def export(self, name, tab, data):
+        if data.get('n', tab.n) != tab.n:                       # made for a copy of this browser tab, or forgotten because there are many
+            self.paper(name, tab, data)
         if not tab.project:
             raise InputError('There is no paper yet.')
         kind = data.get('kind')
         if kind not in ('pdf', 'docx', 'json', 'zip'):
             raise InputError('Unknown kind of file: %s' % kind)
-        p, pictures = tab.project, [sized(base64.b64decode(x)) for x in data.get('png') or ()]
+        p, pictures = tab.project, [base64.b64decode(x) for x in data.get('png') or ()]
+        hidden = not all(x.startswith(b'\x89PNG') for x in pictures)          # the page got nothing from its browser
+        pictures = [] if hidden else [sized(x) for x in pictures]
         with scratch(self.server.folder) as tmp:
             folder = os.path.join(tmp, tab.name + '_paper')
             p.notes = []
-            out = write(p, tab.doc, folder, FORMATS if kind == 'zip' else [kind], pictures, tab.name if tab.uploaded else p.root)
+            out = write(p, tab.doc, folder, FORMATS if kind == 'zip' else [kind], pictures, tab.name if self.server.private(p.root) else p.root)
+            if hidden and not browser():
+                p.notes.append('No PNG figures, because this browser does not let the page read what it draws. Word shows the figures all the same, other programs may not.')
             if kind not in out and kind != 'zip':
                 raise BrowserError(' '.join(p.notes))
             if kind != 'zip':
@@ -5021,6 +5185,38 @@ def opening(source, options=None):
     return dict(start, options=options or {})
 
 
+@contextlib.contextmanager
+def end_with_the_terminal(server):
+    """Ctrl+C ends the server, and so does closing the terminal: what was uploaded must not stay behind."""
+    def end(*_):
+        for x in before:
+            signal.signal(x, signal.SIG_IGN)                    # a second one would break off the cleaning
+        raise KeyboardInterrupt
+
+    def closed(kind):                                           # Windows ends the program as soon as this returns
+        if kind > 1:                                            # 0 and 1 are Ctrl+C and Ctrl+Break, which come as signals
+            shutil.rmtree(server.folder, ignore_errors=True)
+        return 0
+    before = {x: signal.getsignal(x) for x in (getattr(signal, name, None) for name in ('SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK')) if x}
+    before = {x: old for x, old in before.items() if old in (signal.SIG_DFL, signal.default_int_handler)}
+    for x in before:
+        signal.signal(x, end)
+    if os.name == 'nt':
+        import ctypes
+        server.closed = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)(closed)     # kept, or it would be gone when Windows calls it
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(server.closed, 1)
+    try:
+        yield
+    except KeyboardInterrupt:
+        print()
+    finally:
+        server.server_close()
+        if os.name == 'nt':
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(server.closed, 0)
+        for x, old in before.items():                           # whoever opened the window from Python goes on
+            signal.signal(x, old)
+
+
 def serve(source=None, port=0, options=None):
     """Open the browser interface and stay until Ctrl+C."""
     start = opening(source, options)
@@ -5030,20 +5226,16 @@ def serve(source=None, port=0, options=None):
         if port:
             raise InputError('Port %d is in use.' % port)
         server = Server(0, start)
-    print('QM2Paper runs at\n\n  %s\n' % server.address)
-    if 'SSH_CONNECTION' in os.environ:
-        here = server.server_address[1]
-        print('To open it from your own computer, run this there first (VS Code does it by itself):\n\n  ssh -L %d:127.0.0.1:%d %s@%s\n' % (
-            here, here, getpass.getuser(), socket.gethostname()))
-    print('Ctrl+C stops it.', flush=True)
-    if os.name == 'nt' or sys.platform == 'darwin' or any(x in os.environ for x in ('BROWSER', 'DISPLAY', 'WAYLAND_DISPLAY')):
-        threading.Thread(target=webbrowser.open, args=(server.address,), daemon=True).start()
-    try:
+    with end_with_the_terminal(server):
+        print('QM2Paper runs at\n\n  %s\n' % server.address)
+        if 'SSH_CONNECTION' in os.environ:
+            here = server.server_address[1]
+            print('To open it from your own computer, run this there first (VS Code does it by itself):\n\n  ssh -L %d:127.0.0.1:%d %s@%s\n' % (
+                here, here, getpass.getuser(), socket.gethostname()))
+        print('Ctrl+C stops it.', flush=True)
+        if os.name == 'nt' or sys.platform == 'darwin' or any(x in os.environ for x in ('BROWSER', 'DISPLAY', 'WAYLAND_DISPLAY')):
+            threading.Thread(target=webbrowser.open, args=(server.invitation(),), daemon=True).start()
         server.serve_forever()
-    except KeyboardInterrupt:
-        print()
-    finally:
-        server.close()
     return 0
 
 
@@ -5058,7 +5250,7 @@ html,body{height:100%}
 body{margin:0;display:grid;grid:56px minmax(0,1fr)/336px minmax(0,1fr);background:var(--card);color:var(--ink);font:400 14px/20px system-ui,-apple-system,"Segoe UI","Noto Sans",Arial,sans-serif}
 button,input,textarea,select{font:inherit;color:inherit;margin:0}
 :focus-visible{outline:2px solid var(--accent);outline-offset:1px}
-header{grid-column:1/-1;display:flex;align-items:center;gap:8px;padding:0 16px 0 20px;border-bottom:1px solid var(--line)}
+header{grid-column:1/-1;display:flex;align-items:center;gap:8px;min-height:56px;padding:0 16px 0 20px;border-bottom:1px solid var(--line)}
 header b{font-size:16px;font-weight:600}
 #where{flex:1;min-width:0;margin-left:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font:12px/16px var(--mono)}
 button{height:32px;padding:0 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);cursor:pointer;white-space:nowrap;transition:background-color .15s var(--ease),transform .15s var(--ease)}
@@ -5080,7 +5272,7 @@ label:first-child{margin-top:0}
 input[type=text],textarea{display:block;width:100%;height:36px;margin-top:4px;padding:0 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);font-size:14px;line-height:20px}
 textarea{height:56px;padding:7px 12px;resize:vertical}
 select{height:32px;width:100%;margin-top:4px;padding:0 28px 0 10px;border:1px solid var(--line);border-radius:8px;color:var(--ink);font-size:13px;appearance:none;
-background:var(--card) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' fill='none' stroke='%236e6e73' stroke-width='1.5'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E") no-repeat right 8px center;text-overflow:ellipsis}
+background:var(--card) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' fill='none' stroke='%236e6e73' stroke-width='1.5'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E") no-repeat right 8px center;overflow:hidden;text-overflow:ellipsis}
 .pair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0 8px;margin-top:12px}
 .pair label{margin-top:0}
 .check{display:flex;align-items:center;gap:8px;margin-top:12px;color:var(--ink);font-size:13px;line-height:20px;cursor:pointer}
@@ -5094,7 +5286,7 @@ svg.i{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-widt
 .bare:hover{background:var(--raised)!important}
 .bare:focus{background:var(--card)!important}
 .head .bare{margin-left:-8px!important;font-weight:500}
-.rows{margin:0 -8px 0 -8px}
+.rows{margin:0 -8px;overflow-anchor:none}
 .row{display:grid;grid-template-columns:20px minmax(0,1fr) auto auto 28px;align-items:center;height:32px;border-radius:8px;background:var(--card);transition:background-color .15s var(--ease)}
 .row.moving{position:relative;z-index:2;box-shadow:0 8px 24px rgba(0,0,0,.12)}
 .row .grip{display:grid;place-items:center;height:32px;color:#b9b9be;cursor:grab;touch-action:none}
@@ -5121,7 +5313,7 @@ ul{margin:0;padding:0;list-style:none}
 .foot button{width:100%;height:36px}
 .wrong{margin:12px 0 0;color:var(--wrong);font-size:13px;line-height:18px;overflow-wrap:anywhere}
 #stage{position:relative;overflow:hidden;background:var(--stage)}
-#stage iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:var(--stage)}
+#stage iframe{position:absolute;left:0;top:0;width:calc(100%/var(--scale));height:calc(100%/var(--scale));transform:scale(var(--scale));transform-origin:0 0;border:0;background:var(--stage)}
 .sheet{position:absolute;left:50%;top:32px;bottom:-16px;width:min(794px,100% - 64px);transform:translateX(-50%);display:flex;flex-direction:column;align-items:flex-start;padding:min(18vh,144px) 80px 0;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.1)}
 .sheet h1{max-width:13em;margin:0 0 16px;font-size:32px;line-height:38px;font-weight:500;letter-spacing:-.01em;text-wrap:balance}
 .sheet p{max-width:31em;margin:0 0 24px;color:var(--second);font-size:15px;line-height:24px}
@@ -5130,15 +5322,17 @@ ul{margin:0;padding:0;list-style:none}
 .sheet:after{content:"";position:absolute;inset:16px;border:1.5px dashed transparent;border-radius:8px;pointer-events:none}
 body.over .sheet:after{border-color:var(--accent);background:rgba(37,125,224,.05)}
 body.over #stage iframe{opacity:.4}
+#stage iframe.off,#stage.busy iframe{visibility:hidden}
 #wait{position:absolute;left:50%;top:40%;width:240px;transform:translate(-50%,-50%);font-size:14px;color:var(--second);text-align:center;font-variant-numeric:tabular-nums}
 #wait i{display:block;height:3px;margin-top:12px;border-radius:2px;background:rgba(23,23,23,.12);overflow:hidden}
 #wait i:after{content:"";display:block;height:100%;background:var(--ink);transform-origin:left;transform:scaleX(var(--part,0));transition:transform .2s var(--ease)}
 #wrong{position:absolute;left:50%;bottom:24px;transform:translateX(-50%);max-width:min(560px,100% - 48px);padding:12px 16px;border:1px solid var(--line);border-radius:10px;background:#fff;box-shadow:0 8px 24px rgba(0,0,0,.1);color:var(--wrong);font-size:13px;overflow-wrap:anywhere;z-index:3}
-@media(max-width:860px){body{grid:56px auto 1fr/minmax(0,1fr);height:auto;min-height:100%}header{position:sticky;top:0;background:var(--card);z-index:4}aside{border-right:0;border-bottom:1px solid var(--line);overflow:visible}
-.foot{position:static}#stage{height:85vh}#where{display:none}header b{flex:1}.sheet{padding:48px 24px 0}.sheet h1{font-size:26px;line-height:32px}}
+@media(max-width:860px){body{grid:auto auto 1fr/minmax(0,1fr);height:auto;min-height:100%}header{position:sticky;top:0;flex-wrap:wrap;gap:4px 8px;padding:8px 16px 8px 20px;background:var(--card);z-index:4}aside{border-right:0;border-bottom:1px solid var(--line);overflow:visible}
+.foot{position:static}#stage{height:85vh}#where{display:none}#get{margin:0;flex-wrap:wrap}header b{flex:1}.sheet{padding:48px 24px 0}.sheet h1{font-size:26px;line-height:32px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+@media print{body{display:block}body>*{display:none!important}body:before{content:'To print the paper, use the PDF button.'}} /* from the menu of the browser, where only the window can be printed */
 </style></head><body>
-<header><b>QM2Paper</b><span id="where"></span><button class="plain" id="again" hidden>Open another</button><span id="get" hidden>Download <button class="main" id="pdf">PDF</button><button id="docx">Word</button><button id="zip" title="PDF, Word, HTML, figures, numbers as CSV, structures and the input as JSON">All files</button></span></header>
+<header id="top"><b>QM2Paper</b><span id="where"></span><button class="plain" id="again" hidden>Open another</button><span id="get" hidden>Download <button class="main" id="pdf">PDF</button><button id="docx">Word</button><button id="zip" title="PDF, Word, HTML, figures, numbers as CSV, structures and the input as JSON">All files</button></span></header>
 <aside id="side"></aside>
 <div id="stage"><div class="sheet" id="empty"><h1>Drop a folder of output files here</h1>
 <p>Gaussian, ORCA, NWChem, Psi4, QUICK and xTB. The paper comes with its figures, tables and references, and every number shows the file and line it was read from.</p>
@@ -5148,112 +5342,148 @@ body.over #stage iframe{opacity:.4}
 <script>
 const F=/*FACTS*/;
 /*TO_PNG*/
-const $=id=>document.getElementById(id),keep=sessionStorage,side=$('side'),stage=$('stage');
+const $=id=>document.getElementById(id),side=$('side'),stage=$('stage');
+let keep={};try{keep=sessionStorage}catch(e){} // somebody may forbid pages to store anything
+function store(text){try{keep.spec=text}catch(e){delete keep.spec}} // or there is no room for it: then a reload starts again
 const tab=keep.tab||(keep.tab=Math.random().toString(36).slice(2));
-let spec=null,shown=null,removed=[],edits=0,sending=false,timer=0,frame=null;
+if(keep.token!==F.token){if(F.start.spec||F.start.json)delete keep.spec;keep.token=F.token} // another start in the same tab: its own input counts
+let spec=null,shown=null,edits=0,made=0,typed=false,sending=false,dragging=false,timer=0; // edits: changes so far, made: those that the paper has
+let good=''; // the input of the paper that is shown
 
 // icons: Lucide, ISC licence
 const ICONS={folder:'<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
 up:'<path d="M14 9 9 4 4 9"/><path d="M20 20h-7a4 4 0 0 1-4-4V4"/>',file:'<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
 x:'<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',grip:'<circle cx="9" cy="12" r="1"/><circle cx="9" cy="5" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="19" r="1"/>'};
 function icon(name){const t=document.createElement('template');t.innerHTML='<svg class="i" viewBox="0 0 24 24" aria-hidden="true">'+ICONS[name]+'</svg>';return t.content.firstChild}
-function h(tag,props,...kids){const [name,...cls]=tag.split('.'),e=document.createElement(name);if(cls.length)e.className=cls.join(' ');
-for(const [k,v] of Object.entries(props||{})){if(v==null)continue;if(k.startsWith('on'))e.addEventListener(k.slice(2),v);else if(k in e)e[k]=v;else e.setAttribute(k,v)}
+function h(tag,props,...kids){const [name,...cls]=tag.split('.'),e=document.createElement(name);if(cls.length)e.className=cls.join(' ');e.on={};
+for(const [k,v] of Object.entries(props||{})){if(v==null)continue;if(k.startsWith('on')){e.on[k.slice(2)]=v;e.addEventListener(k.slice(2),x=>x.currentTarget.on[x.type](x))}else if(k in e||k==='key')e[k]=v;else e.setAttribute(k,v)}
 e.append(...kids.flat().filter(x=>x!=null&&x!==false&&x!==''));return e}
+// bring what is on the page up to date in place: what somebody is typing in, has open or is pressing must not be exchanged, nor become that of another row (key)
+function renew(a,kids){let x=a.firstChild; // from one to the next: childNodes[k] and children[k] may give an old answer in Safari
+const drop=()=>{const next=x.nextSibling;x.remove();x=next};
+for(const b of kids){while(x&&x.key&&!kids.some(k=>k.key===x.key))drop();
+let y=x;while(b.key&&y&&y.key!==b.key)y=y.nextSibling;
+if(!y){a.insertBefore(b,x);continue}if(y===x)x=x.nextSibling;else a.insertBefore(y,x);become(y,b)}
+while(x)drop()}
+function become(a,b){if(a.nodeName!==b.nodeName||String(Object.keys(a.on||{}))!==String(Object.keys(b.on||{})))return a.replaceWith(b);
+if(a.nodeType===3){if(a.data!==b.data)a.data=b.data;return}
+const {value,checked}=b;a.on=b.on;a.key=b.key;for(const {name} of [...a.attributes])if(name!=='style'&&!b.hasAttribute(name))a.removeAttribute(name);
+for(const {name,value} of b.attributes)if(a.getAttribute(name)!==value)a.setAttribute(name,value);
+renew(a,[...b.childNodes]);if(a.checked!==checked)a.checked=checked;if(a.value!==value&&!(a===document.activeElement&&/^text/.test(a.type)))a.value=value}
 
-async function api(action,data,blob){const r=await fetch('/api/'+action,{method:'POST',headers:{'X-Token':F.token,'X-Tab':tab},body:JSON.stringify(data||{})}).catch(()=>{throw new Error('qm2paper has stopped. Start it again in the terminal.')});
-if(r.ok&&blob){wrong(decodeURIComponent(r.headers.get('X-Notes')||''));return r.blob()}
-const j=await r.json();if(!r.ok)throw Object.assign(new Error(j.error),{print:j.print});return j}
+async function ask(path,body){const r=await fetch('/api/'+path,{method:'POST',headers:{'X-Token':F.token,'X-Tab':tab},body}).catch(()=>{throw new Error('qm2paper has stopped. Start it again in the terminal.')});
+if(!r.ok){const j=await r.json();throw Object.assign(new Error(j.error),{print:j.print,status:r.status})}return r}
+async function api(action,data,blob){const r=await ask(action,JSON.stringify(data||{}));if(!blob)return r.json();wrong(decodeURIComponent(r.headers.get('X-Notes')||''));return r.blob()}
 function wrong(text){$('wrong').textContent=text||'';$('wrong').hidden=!text}
-function wait(text,part){$('wait').hidden=!text;$('wait').firstChild.textContent=text||'';$('wait').style.setProperty('--part',part||0);if(text)$('empty').hidden=true}
+function wait(text,part){$('wait').hidden=!text;$('wait').firstChild.textContent=text||'';$('wait').style.setProperty('--part',part||0);
+side.inert=$('get').inert=!!text;stage.classList.toggle('busy',!!text);$('empty').hidden=!!(text||shown)}
+const sleep=ms=>new Promise(y=>setTimeout(y,ms));
 
 // ---- finding the outputs
-async function go(path,note){let at;try{at=await api('folder',{path})}catch(e){if(!side.children.length)return go('/',e.message);return tell(e.message)}
+async function go(path,note){let at;const tell=text=>{let w=side.querySelector('.wrong');if(!w)side.querySelector('form').after(w=h('p.wrong',{}));w.textContent=text};
+try{at=await api('folder',{path})}catch(e){if(side.querySelector('form'))return tell(e.message);return path==='/'?wrong(e.message):go('/',e.message)}
 const field=h('input',{type:'text',value:at.path,spellcheck:false,'aria-label':'Folder'}),line=(i,name,run,n)=>h('button',{type:'button',onclick:run,title:name},icon(i),h('span',{},name),n?h('small',{},n):null);
-const tell=text=>{let w=side.querySelector('.wrong');if(!w)side.querySelector('form').after(w=h('p.wrong',{}));w.textContent=text};
 side.replaceChildren(h('h2',{},'Folders on '+F.host),h('form',{onsubmit:e=>{e.preventDefault();go(field.value)}},field),
 h('div.list',{},at.parent&&line('up','Up',()=>go(at.parent)),at.folders.map(f=>line('folder',f.name,()=>go(f.path),f.outputs)),at.inputs.map(f=>line('file',f.name,()=>start({json:f.path})))),
 h('div.foot',{},h('button.main',{type:'button',onclick:()=>start({spec:{folder:at.path}})},at.outputs?'Make the paper from '+at.outputs+(at.outputs>1?' files':' file'):'Make the paper')));
 side.scrollTop=0;if(note)tell(note)}
-function first(){spec=shown=null;removed=[];delete keep.spec;if(frame){frame.remove();frame=null}$('again').hidden=$('get').hidden=true;$('where').textContent='';document.title='QM2Paper';wait();wrong();$('empty').hidden=false}
-async function start(data){const from=[...side.children];wrong();if(frame){frame.remove();frame=null}wait('Reading the files');
+function first(){spec=shown=null;made=edits;clearTimeout(timer);delete keep.spec;frame.className='off';$('again').hidden=$('get').hidden=true;$('where').textContent='';document.title='QM2Paper';wait();wrong()}
+async function start(data){await flush();wrong();wait('Reading the files'); // whatever goes wrong, the paper that is open stays
 const poll=setInterval(async()=>{try{const p=await api('progress');if(p.total&&!$('wait').hidden)wait('Reading '+p.done+' of '+p.total+' files',p.done/p.total)}catch(e){}},250);
-try{accept(await api('paper',Object.assign({new:!(data.spec&&data.spec.uploaded),options:F.start.options},data)))}catch(e){first();side.replaceChildren(...from);wrong(e.message)}finally{clearInterval(poll);wait()}}
+try{const got=await api('paper',Object.assign({options:F.start.options},data));made=edits;frame.className='off';side.replaceChildren();side.scrollTop=0;accept(got)}
+catch(e){wrong(e.message);if(!side.firstChild)go(data.spec&&data.spec.folder||F.start.path||'')}finally{clearInterval(poll);wait()}}
 
 async function collect(entry,path,out){if(entry.isFile)out.push([path+entry.name,await new Promise((y,n)=>entry.file(y,n))]);
 else{const r=entry.createReader();for(;;){const some=await new Promise((y,n)=>r.readEntries(y,n));if(!some.length)break;for(const e of some)await collect(e,path+entry.name+'/',out)}}}
 async function isOutput(file){if(!file.size)return false;if(/\.gz$/i.test(file.name))return true;const b=new Uint8Array(await file.slice(0,2).arrayBuffer());if((b[0]==255&&b[1]==254)||(b[0]==254&&b[1]==255))return true;
 const head=await file.slice(0,300000).text();return F.marks.some(m=>head.includes(m))}
-async function send(files){wrong();if(files.length===1&&/\.json$/i.test(files[0][0])){try{return start({spec:JSON.parse(await files[0][1].text())})}catch(e){return wrong(files[0][0]+' is not valid JSON: '+e.message)}}
-first();const batch=Math.random().toString(36).slice(2),good=[];let n=0;
+async function send(files){wrong();if(files.length===1&&/\.json$/i.test(files[0][0])){let given;try{given=JSON.parse(await files[0][1].text())}catch(e){return wrong(files[0][0]+' is not valid JSON: '+e.message)}return start({spec:given})}
+try{const batch=Math.random().toString(36).slice(2),good=[];let n=0,done=0,at=0;
 for(const f of files){if(n++%20==0)wait('Looking through '+files.length+' files',n/files.length);if(!f[0].split('/').some(x=>x[0]==='.')&&await isOutput(f[1]))good.push(f)}
-if(!good.length){first();return wrong('None of these files is an output of Gaussian, ORCA, NWChem, Psi4, QUICK or xTB.')}
-let done=0,at=0;const one=async()=>{while(at<good.length){const [name,file]=good[at++];
-const r=await fetch('/api/upload?batch='+batch+'&name='+encodeURIComponent(name),{method:'POST',headers:{'X-Token':F.token,'X-Tab':tab},body:file});if(!r.ok)throw new Error((await r.json()).error);
+if(!good.length)throw new Error('None of these files is an output of Gaussian, ORCA, NWChem, Psi4, QUICK or xTB.');
+const one=async()=>{while(at<good.length){const [name,file]=good[at++];await ask('upload?batch='+batch+'&name='+encodeURIComponent(name),file);
 wait('Copying '+(++done)+' of '+good.length+' files',done/good.length)}};
-try{await Promise.all([one(),one(),one(),one()])}catch(e){first();return wrong(e.message)}
-start({spec:{uploaded:batch}})}
-addEventListener('dragover',e=>{e.preventDefault();document.body.classList.add('over')});
-addEventListener('dragleave',e=>{if(!e.relatedTarget)document.body.classList.remove('over')});
-addEventListener('drop',async e=>{e.preventDefault();document.body.classList.remove('over');const entries=[...e.dataTransfer.items].map(i=>i.webkitGetAsEntry&&i.webkitGetAsEntry()).filter(Boolean),out=[];
-for(const x of entries)await collect(x,'',out);if(out.length)send(out)});
+await Promise.all([one(),one(),one(),one()]);await start({spec:{uploaded:batch}})}catch(e){wrong(e.message)}finally{wait()}}
+const over=yes=>document.body.classList.toggle('over',yes),files=e=>[...e.dataTransfer.types].includes('Files'); // words that are dragged go their own way
+const above=e=>{if(files(e)){e.preventDefault();over(true)}};
+addEventListener('dragover',above);
+addEventListener('dragleave',e=>{if(!e.relatedTarget)over(false)});
+addEventListener('drop',async e=>{if(!files(e))return;e.preventDefault();over(false);const out=[],got=[...e.dataTransfer.items].filter(i=>i.kind==='file').map(i=>{const x=i.webkitGetAsEntry&&i.webkitGetAsEntry();return x&&x.isDirectory?x:i.getAsFile()}).filter(Boolean);
+if(!got.length||!$('wait').hidden)return;
+try{wait('Looking through the files');for(const x of got)if(x.isDirectory)await collect(x,'',out);else out.push([x.name,x]);await send(out)}catch(e){wrong(e.message)}finally{wait()}});
 for(const [button,input] of [['pickfolder','folderinput'],['pickfiles','filesinput']]){$(button).onclick=()=>$(input).click();$(input).onchange=e=>{const f=[...e.target.files].map(x=>[x.webkitRelativePath||x.name,x]);e.target.value='';if(f.length)send(f)}}
 
 // ---- the paper
-function accept(got){shown=got;spec=got.spec;keep.spec=JSON.stringify(spec);$('again').hidden=$('get').hidden=false;$('where').textContent=got.place||got.name;document.title=got.name+' · QM2Paper';$('empty').hidden=true;wrong();panel();preview()}
-function fit(f){const w=stage.clientWidth;if(w>720)f.contentDocument.documentElement.style.zoom=Math.min(1.35,Math.max(.7,(w-56)/794)).toFixed(3)}
-function preview(){const old=frame,f=h('iframe',{title:'The paper'});f.style.opacity=0;f.src='/paper?tab='+tab+'&t='+encodeURIComponent(F.token)+'&n='+shown.n;frame=f;
-f.onload=()=>{if(frame!==f)return f.remove();fit(f);if(old&&old.contentWindow)f.contentWindow.scrollTo(0,old.contentWindow.scrollY);f.style.opacity=1;for(const x of stage.querySelectorAll('iframe'))if(x!==f)x.remove();
-f.contentWindow.addEventListener('dragover',e=>{e.preventDefault();document.body.classList.add('over')});f.contentWindow.addEventListener('drop',e=>{e.preventDefault();dispatchEvent(new DragEvent('drop',{dataTransfer:e.dataTransfer}))})};
-stage.append(f)}
-addEventListener('resize',()=>{if(frame&&frame.contentDocument)fit(frame)});
-function change(run,now){run();edits++;keep.spec=JSON.stringify(spec);clearTimeout(timer);timer=setTimeout(update,now?0:350)}
-async function update(){if(sending)return;sending=true;try{for(;;){const n=edits;let got;try{got=await api('paper',{spec})}catch(e){if(n===edits){wrong(e.message);break}continue}
-if(n===edits){accept(got);break}}}finally{sending=false}}
+function accept(got){shown=got;spec=got.spec;store(good=JSON.stringify(spec));$('again').hidden=$('get').hidden=false;$('where').textContent=got.place||got.name;document.title=got.name+' · QM2Paper';$('empty').hidden=true;wrong();panel();preview()}
+// the paper as wide as there is room for, scaled from outside: with zoom inside, Firefox misplaces the text of the figures
+function fit(){const w=stage.clientWidth;stage.style.setProperty('--scale',w>720?Math.min(1.35,Math.max(.7,(w-56)/794)).toFixed(3):1)}
+fit();new ResizeObserver(fit).observe(stage);
+// always the same frame: Safari forgets what can be undone when one comes, goes or loads. It is written at once, so nothing is seen in between
+const frame=h('iframe.off',{title:'The paper'});stage.append(frame);
+function preview(){const w=frame.contentWindow,d=w.document,y=frame.className?0:w.scrollY;d.open();d.write(shown.page);d.close();w.scrollTo(0,y);frame.className='';
+w.addEventListener('click',e=>{const a=e.target.closest('a[href^="#"]');if(a){e.preventDefault();d.getElementById(a.hash.slice(1)).scrollIntoView()}}); // it has no address of its own to go to
+w.addEventListener('keydown',paperkey);w.addEventListener('dragover',above);w.addEventListener('dragleave',e=>{if(!e.relatedTarget)over(false)});w.addEventListener('drop',e=>{if(!files(e))return;e.preventDefault();dispatchEvent(new DragEvent('drop',{dataTransfer:e.dataTransfer}))})}
+function change(run,now){typed=!now||edits!==made&&typed;run();edits++;store(JSON.stringify(spec));clearTimeout(timer);timer=setTimeout(update,now?0:350)}
+async function update(){if(sending)return;sending=true;try{for(;;){const n=edits;let got,no;try{got=await api('paper',{spec})}catch(e){no=e}
+while(dragging)await sleep(50);
+if(n!==edits)continue;
+if(got){made=n;accept(got);break}
+wrong(no.message);if(no.status===400){store(good);if(!typed){spec=JSON.parse(good);made=edits;panel()}}break}}finally{sending=false}} // a click that cannot be is taken back, a text stays as it was typed
+async function flush(){clearTimeout(timer);while(sending)await sleep(50);if(edits!==made)await update()}
 
 const NAMES={G:'Gibbs energy',H:'Enthalpy',E0:'E + ZPE',E:'Electronic energy'},TYPES={reaction:'Reaction',conformers:'Conformers',isomers:'Isomers',molecules:'Molecules'};
 function choice(label,options,value,run,key){return h('label',{},label,h('select',{onchange:e=>change(()=>run(e.target.value),1),'data-key':key},options.map(o=>{const [v,t]=Array.isArray(o)?o:[o,o];return h('option',{value:v,selected:v===value,title:t},t)})))}
 function text(label,key,more){return h('label',{},label,h(more||'input',{type:more?null:'text',value:spec[key]||'','data-key':key,oninput:e=>change(()=>{spec[key]=e.target.value})}))}
-function panel(){const a=document.activeElement,key=a&&side.contains(a)&&a.dataset.key,from=key&&a.selectionStart,top=side.scrollTop;
-const lines=[h('div',{},text('Title','title','textarea'),text('Authors','authors'),text('Affiliation','affiliation')),shown.sets.map(set)];
-const checks=shown.sets.flatMap(g=>g.checks);if(checks.length)lines.push(h('section',{},h('h2',{},'To check',h('span',{},checks.length)),h('ul.notes',{},checks.map(c=>h('li',{},c)))));
-const byhand=new Set(removed.flatMap(r=>(r.states.flatMap(s=>s.files||[])))),left=shown.left.filter(l=>!byhand.has(l.file));
-if(left.length||removed.length)lines.push(h('section',{},h('h2',{},'Not used',h('span',{},left.length+byhand.size)),h('ul',{},
-removed.map(r=>h('li.item',{},h('b',{},r.label),h('button',{type:'button',onclick:()=>back(r)},'Put back'),'left out by hand')),left.map(l=>h('li.item',{},h('b',{},l.file+(l.line?':'+l.line:'')),h('span',{}),l.why)))));
-side.replaceChildren(...lines.flat());side.scrollTop=top;const again=key&&side.querySelector('[data-key="'+CSS.escape(key)+'"]');if(again){again.focus({preventScroll:true});if(from!=null&&again.setSelectionRange)again.setSelectionRange(from,from)}}
-function set(g,i){const s=spec.sets[i],find=l=>s.states.find(x=>x.label===l),rows=g.states.map(x=>({...x,entry:find(x.label),partsof:x.parts.map(find)}));
-const order=()=>{const out=[];for(const r of rows)for(const x of [...r.partsof,r.entry])if(!out.includes(x))out.push(x);s.states=out};
-const box=h('div.rows',{},rows.map((r,j)=>row(g,s,i,rows,r,j,order)));
+function panel(){const lines=[h('div',{key:'words'},text('Title','title','textarea'),text('Authors','authors'),text('Affiliation','affiliation')),shown.sets.map(set)];
+const checks=shown.sets.flatMap(g=>g.checks);if(checks.length)lines.push(h('section',{key:'check'},h('h2',{},'To check',h('span',{},checks.length)),h('ul.notes',{},checks.map(c=>h('li',{},c)))));
+const out=spec.sets.flatMap(s=>s.states.filter(x=>x.unused&&!s.states.some(y=>y.unused&&needs(y,x))).map(x=>[s,x])),left=shown.left; // what was left out stays in the input, with a mark
+if(left.length||out.length)lines.push(h('section',{key:'left'},h('h2',{},'Not used',h('span',{},left.length+out.length)),h('ul',{},
+out.map(([s,x])=>h('li.item',{key:spec.sets.indexOf(s)+' '+x.label},h('b',{},(spec.sets.length>1&&s.name?s.name+', ':'')+x.label),h('button',{type:'button',onclick:()=>change(()=>{for(const y of s.states)if(y===x||needs(x,y))delete y.unused},1)},'Put back'),'left out by hand')),
+left.map(l=>h('li.item',{key:'file '+l.file},h('b',{},l.file+(l.line?':'+l.line:'')),h('span',{}),l.why)))));
+renew(side,lines.flat())}
+side.addEventListener('focusout',()=>setTimeout(()=>{if(shown&&edits===made&&!dragging)panel()})); // a field that is left says what the paper says
+const needs=(sum,x)=>(sum.sum||[]).includes(x.label);
+function set(g){const i=g.at,s=spec.sets[i],find=l=>s.states.find(x=>x.label===l&&!x.unused),rows=g.states.map(x=>({...x,entry:find(x.label),partsof:x.parts.map(find)}));
+const order=()=>{const parts=s.states.filter(x=>s.states.some(y=>needs(y,x))),all=s.states.filter(x=>!parts.includes(x)),out=rows.map(r=>r.entry); // the molecules of the sums, and the rows
+all.forEach((x,k)=>{if(!out.includes(x))out.splice(k?out.indexOf(all[k-1])+1:0,0,x)});s.states=[...parts,...out];delete s['//order as found']}; // a row that is not shown stays after the one it follows
+const box=h('div.rows',{},rows.map(r=>row(s,rows,r,order)));
 const ref=g.reference&&choice('Relative to',g.states.map(x=>x.label),g.reference,v=>s.reference=v,'ref'+i);
-return h('section',{},h('div.head',{},shown.sets.length>1?h('input.bare',{type:'text',value:s.name,'data-key':'set'+i,'aria-label':'Name of the set',oninput:e=>change(()=>{s.name=e.target.value})}):h('h2',{},g.type==='molecules'||g.type==='single'?'Molecules':'States'),
+return h('section',{key:'set '+i},h('div.head',{},shown.sets.length>1?h('input.bare',{type:'text',value:s.name,'data-key':'set'+i,'aria-label':'Name of the set',oninput:e=>change(()=>{s.name=e.target.value})}):h('h2',{},g.type==='molecules'||g.type==='single'?'Molecules':'States'),
 g.states.length>1&&h('select',{'aria-label':'Kind of set',onchange:e=>change(()=>{s.type=e.target.value;delete s.reference},1)},Object.entries(TYPES).map(([v,t])=>h('option',{value:v,selected:v===g.type},t)))),box,
 h('div.pair',{},g.energies.length>1&&choice('Energy',g.energies.map(a=>[a,NAMES[a]]).reverse(),g.energy,v=>s.energy=v,'energy'+i),ref&&choice('Unit',F.units,g.unit,v=>s.unit=v,'unit'+i)),
 h('div.pair',{},ref,g.levels.length>1&&choice('Level of theory',g.levels,g.chosen,v=>s.level=v,'level'+i)),
 g.temperatures.length>1&&(g.energy==='G'||g.energy==='H'||g.type==='conformers')&&h('div.pair',{},choice('Temperature',g.temperatures.map(t=>[String(t),t+' K']),String(g.temperature),v=>s.temperature=Number(v),'temperature'+i)),
 g.energy==='G'&&g.frequencies&&h('label.check',{},h('input',{type:'checkbox',checked:g.quasi_harmonic,onchange:e=>change(()=>s.quasi_harmonic=e.target.checked,1)}),'Quasi-harmonic entropies'),
 g.energy==='G'&&g.frequencies&&g.type==='reaction'&&h('label.check',{},h('input',{type:'checkbox',checked:g.standard_state==='1 M',onchange:e=>change(()=>s.standard_state=e.target.checked?'1 M':'1 atm',1)}),'Standard state 1 M'))}
-function row(g,s,i,rows,r,j,order){const name=h('input.bare',{type:'text',value:r.label,'data-key':'s'+i+'.'+j,'aria-label':'Name',title:r.files.join('\n'),spellcheck:false,
-oninput:e=>{const to=e.target.value.trim();if(!to)return;change(()=>{for(const x of s.states)if(x.sum)x.sum=x.sum.map(l=>l===r.entry.label?to:l);if(s.reference===r.entry.label)s.reference=to;r.entry.label=to})},
-onkeydown:e=>{const d=e.altKey&&{ArrowUp:-1,ArrowDown:1}[e.key];if(d&&rows[j+d]){e.preventDefault();[rows[j],rows[j+d]]=[rows[j+d],rows[j]];name.dataset.key='s'+i+'.'+(j+d);change(order,1)}else if(e.key==='Enter')name.blur()}});
-const e=h('div.row',{},h('span.grip',{title:'Drag to reorder (Alt+Up, Alt+Down)',onpointerdown:p=>drag(p,e,rows,r,order)},icon('grip')),name,h('output',{},r.value),h('output',{hidden:!r.share},r.share&&r.share+' %'),
-h('button',{type:'button',title:'Leave out','aria-label':'Leave out '+r.label,onclick:()=>{const states=[...r.partsof,r.entry];removed.push({label:r.label,states,at:j,set:{...s,states:[]}});
-change(()=>{s.states=s.states.filter(x=>!states.includes(x));spec.left_out=spec.left_out||{};for(const x of states)for(const f of x.files||[])spec.left_out[f]='left out by hand';if(!s.states.length)spec.sets.splice(i,1)},1)}},icon('x')));return e}
-function back(r){removed=removed.filter(x=>x!==r);change(()=>{let s=spec.sets.find(x=>x.name===r.set.name);if(!s)spec.sets.push(s=r.set);s.states.splice(Math.min(r.at,s.states.length),0,...r.states);for(const x of r.states)for(const f of x.files||[])delete spec.left_out[f]},1)}
-function drag(p,e,rows,r,order){p.preventDefault();const box=e.parentNode,y0=p.clientY;let at=rows.indexOf(r),moved=0;const from=at;e.classList.add('moving');p.target.setPointerCapture(p.pointerId);
-const move=q=>{const y=q.clientY-y0;e.style.transform='translateY('+(y-moved*32)+'px)';const to=Math.max(0,Math.min(rows.length-1,from+Math.round(y/32)));
-if(to!==at){rows.splice(at,1);rows.splice(to,0,r);const others=[...box.children].filter(x=>x!==e);box.insertBefore(e,others[to]||null);at=to;moved=to-from;e.style.transform='translateY('+(y-moved*32)+'px)'}};
-const end=()=>{removeEventListener('pointermove',move);removeEventListener('pointerup',end);removeEventListener('pointercancel',end);e.classList.remove('moving');e.style.transform='';if(at!==from)change(order,1)};
+function row(s,rows,r,order){const name=h('input.bare',{type:'text',value:r.label,'aria-label':'Name',title:r.files.join('\n'),spellcheck:false,
+oninput:e=>{const to=e.target.value.trim();if(!to)return;e.currentTarget.parentNode.key=to;change(()=>{if(s.reference===r.entry.label)s.reference=to;r.entry.label=to})},
+onkeydown:e=>{const d=e.altKey&&{ArrowUp:-1,ArrowDown:1}[e.key],at=rows.indexOf(r),mine=e.currentTarget.parentNode,other=d&&(d<0?mine.previousSibling:mine.nextSibling);
+if(other){e.preventDefault();rows[at]=rows[at+d];rows[at+d]=r;mine[d<0?'after':'before'](other);change(order,1)}else if(e.keyCode===13)e.currentTarget.blur()}}); // 229: an Enter that only ends a composed word
+return h('div.row',{key:r.label},h('span.grip',{title:'Drag to reorder (Alt+Up, Alt+Down)',onpointerdown:p=>drag(p,p.currentTarget.parentNode,rows,r,order)},icon('grip')),name,h('output',{},r.value),h('output',{hidden:!r.share},r.share&&r.share+' %'),
+(rows.length>1||shown.sets.length>1)&&h('button',{type:'button',title:'Leave out','aria-label':'Leave out '+r.label,onclick:()=>change(()=>{r.entry.unused=true;
+for(const x of r.partsof)if(!s.states.some(y=>!y.unused&&needs(y,x)))x.unused=true},1)},icon('x')))} // a molecule may be needed elsewhere
+function drag(p,e,rows,r,order){p.preventDefault();const box=e.parentNode,sheet=side.scrollHeight>side.clientHeight?side:document.scrollingElement,y0=p.clientY+sheet.scrollTop,hold=()=>p.target.setPointerCapture(p.pointerId);
+let at=rows.indexOf(r),moved=0,last=p,seen=sheet.scrollTop;const from=at;e.classList.add('moving');dragging=true;hold();
+const move=q=>{last=q;const y=q.clientY+sheet.scrollTop-y0;e.style.transform='translateY('+(y-moved*32)+'px)';const to=Math.max(0,Math.min(rows.length-1,from+Math.round(y/32)));
+if(to!==at){rows.splice(at,1);rows.splice(to,0,r);const others=[...box.querySelectorAll('.row')].filter(x=>x!==e);box.insertBefore(e,others[to]||null);hold();at=to;moved=to-from;e.style.transform='translateY('+(y-moved*32)+'px)'}};
+const run=setInterval(()=>{const y=last.clientY,way=Math.sign(y-p.clientY);if(way<0?y<$('top').offsetHeight+32:y>innerHeight-32)sheet.scrollTop+=8*way; // at the edge the list runs on
+if(sheet.scrollTop!==seen){seen=sheet.scrollTop;move(last)}},16);
+const end=()=>{dragging=false;clearInterval(run);removeEventListener('pointermove',move);removeEventListener('pointerup',end);removeEventListener('pointercancel',end);e.classList.remove('moving');e.style.transform='';if(at!==from)change(order,1)};
 addEventListener('pointermove',move);addEventListener('pointerup',end);addEventListener('pointercancel',end)}
 
 // ---- taking it home
 async function drawings(){const out=[];for(const s of frame.contentDocument.querySelectorAll('figure svg'))out.push(await toPng(new XMLSerializer().serializeToString(s),600));return out}
-function print(){shown.pdf=false;frame.contentDocument.documentElement.style.zoom=1;frame.contentWindow.print();fit(frame)}
-async function take(kind){const b=$(kind),label=b.textContent;wrong();if(kind==='pdf'&&!shown.pdf)return print();
-b.disabled=true;b.style.width=b.offsetWidth+'px';b.textContent='…';try{if(timer&&edits){clearTimeout(timer);while(sending)await new Promise(r=>setTimeout(r,50));await update()}
-const blob=await api('export',{kind,png:kind==='pdf'?[]:await drawings()},1),a=h('a',{href:URL.createObjectURL(blob),download:shown.name+(kind==='zip'?'_paper.zip':'.'+kind)});a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000)}
+function print(){shown.pdf=false;frame.contentWindow.print()}
+async function paperkey(e){if(e.keyCode!==80||!(/Mac/.test(navigator.platform)?e.metaKey:e.ctrlKey)||e.shiftKey||e.altKey||!shown)return; // Ctrl+P is for the paper, not for this window
+e.preventDefault();await flush();if(edits===made)frame.contentWindow.print()}
+addEventListener('keydown',paperkey);
+async function take(kind){const b=$(kind),label=b.textContent;wrong();b.disabled=true;b.style.width=b.offsetWidth+'px';b.textContent='…';
+try{await flush();if(edits!==made)return;
+if(kind==='pdf'&&!shown.pdf)return print();
+const blob=await api('export',{kind,n:shown.n,spec,png:kind==='pdf'?[]:await drawings()},1),a=h('a',{href:URL.createObjectURL(blob),download:shown.name+(kind==='zip'?'_paper.zip':'.'+kind)});a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000)}
 catch(e){if(e.print)print();else wrong(e.message)}finally{b.disabled=false;b.textContent=label;b.style.width=''}}
 for(const k of ['pdf','docx','zip'])$(k).onclick=()=>take(k);
-$('again').onclick=()=>{const at=shown&&shown.place;first();go(at||F.start.path||'')};
+$('again').onclick=async()=>{await flush();const at=shown&&shown.place;first();go(at||F.start.path||'')};
 if(F.example){$('example').hidden=false;$('example').onclick=()=>start({spec:{folder:F.example}})}
 (async()=>{const s=F.start;if(keep.spec)return start({spec:JSON.parse(keep.spec),options:{}});if(s.spec||s.json)return start(s);go(s.path)})();
 </script></body></html>
