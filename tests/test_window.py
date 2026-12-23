@@ -40,6 +40,10 @@ def free_port():
         return s.getsockname()[1]
 
 
+LAST_NUMBER = """all => all.map(e => { const m = /:[0-9]+$/.exec(e.textContent), w = document.createTreeWalker(e, 4), r = document.createRange(); let n, last; while (n = w.nextNode()) last = n;
+    if (!m) return ''; r.setStart(last, last.data.length - m[0].length + 1); r.setEnd(last, last.data.length); return new Set([...r.getClientRects()].map(x => Math.round(x.top))).size })"""      # on how many lines it is
+
+
 class Clicks:
     """The tests of one browser."""
 
@@ -456,6 +460,24 @@ class Clicks:
                 page.mouse.up()
                 self.becomes(lambda: self.names()[:6], ['S0', 'S1', 'S2', 'S3', 'S39', 'S4'])
 
+    def test_a_row_held_at_the_edge(self):
+        """The list runs on only while there is more of it."""
+        for size in ((1440, 500), (700, 600)):
+            with self.subTest(size=size):
+                page = self.start('--gui', self.reaction(), size=size)
+                self.opened()
+                self.paper()
+                at = lambda: page.evaluate('[side.scrollTop, scrollY]')
+                grip, before = page.locator('.grip').nth(0).bounding_box(), at()
+                self.assertLess(page.locator('.row').nth(2).bounding_box()['y'] + 32, size[1])
+                page.mouse.move(grip['x'] + 8, grip['y'] + 8)
+                page.mouse.down()
+                page.mouse.move(grip['x'] + 8, size[1] - 5, steps=8)
+                page.wait_for_timeout(500)
+                self.assertEqual(at(), before)
+                page.mouse.up()
+                self.becomes(self.names, ['TS', 'P', 'R'])
+
     def test_choices(self):
         page = self.start('--gui', self.reaction())
         self.opened()
@@ -657,6 +679,21 @@ class Clicks:
         self.put_back('P', ['R', 'TS', 'P'])
         self.becomes(self.values, ['6.3', '25.1', '0.0'])                       # and everything counts from it again
 
+    def test_a_reference_by_the_name_it_had(self):
+        """Until the paper is made again, the list has the old names."""
+        page = self.start('--gui', self.reaction())
+        self.opened()
+
+        def slow(route):
+            time.sleep(1)
+            route.continue_()
+        page.route('**/api/paper', slow)
+        page.locator('.row input').nth(1).fill('Saddle')
+        page.select_option('[data-key=ref0]', 'TS')
+        self.becomes(self.values, ['−18.8', '0.0', '−25.1'])
+        self.paper()
+        self.assertEqual((self.names(), page.input_value('[data-key=ref0]'), page.is_visible('#wrong')), (['R', 'Saddle', 'P'], 'Saddle', False))
+
     def test_a_choice_that_cannot_be(self):
         folder = self.reaction()
         gau(self.at('TS', 'other.log'), -158.4, '# wb97xd/def2tzvp', chain(120))
@@ -843,6 +880,22 @@ class Clicks:
                 page.keyboard.press('Escape')
                 self.assertFalse(box.is_visible())
 
+    def test_where_a_number_comes_from_in_the_file(self):
+        """The paper on its own, without the window."""
+        p = qp.run(self.reaction(), output=self.at('out'), formats=['html'])
+        for size in ((1300, 700), (600, 700)):
+            with self.subTest(size=size):
+                page = self.browser.new_page(viewport={'width': size[0], 'height': size[1]})
+                self.addCleanup(page.close)
+                page.goto(pathlib.Path(p.outputs['html']).as_uri())
+                for x in page.query_selector_all('td [data-k]')[::7]:
+                    page.mouse.move(1, 1)
+                    x.scroll_into_view_if_needed()
+                    x.hover()
+                    a, b = x.bounding_box(), page.query_selector('#from').bounding_box()
+                    self.assertTrue(b['x'] >= 0 and b['y'] >= 0 and b['x'] + b['width'] <= size[0] and b['y'] + b['height'] <= size[1], (x.text_content(), a, b))
+                    self.assertAlmostEqual(min(abs(b['y'] - a['y'] - a['height']), abs(a['y'] - b['y'] - b['height'])), 7, delta=1.5)
+
     def test_the_figure_is_right_at_every_size(self):
         page = self.start('--gui', self.reaction())
         self.opened()
@@ -896,6 +949,33 @@ class Clicks:
         self.assertEqual(len(tops), 3)
         self.assertLess(max(tops) - min(tops), 1, tops)
 
+    def test_the_number_of_a_line_is_never_torn(self):
+        """The name of the file before it can be long, and breaks instead."""
+        for k in range(14):
+            gau(self.at('c%02d_%s.log' % (k, 'x' * (k + 8))), -158. + .001 * k, '# opt freq b3lyp/6-31g(d)', chain(50 + 10 * k), ZPE=.13, dH=.14, dG=.1, freqs=(50., 900.))
+            gau(self.at('d%02d_%s.log' % (k, 'x' * (k + 8))), -158., '# opt freq b3lyp/6-31g(d)', chain(50 + 10 * k), post=[' Error termination via Lnk1e in l502.exe'], end=False)
+        page = self.start('--gui', self.dir, size=(1200, 900))
+        self.becomes(lambda: len(self.names()), 14)
+        for name, where, css in (('paper', self.paper(), '.si small'), ('left', page, '.item b')):
+            got = where.eval_on_selector_all(css, LAST_NUMBER)
+            self.assertEqual((len(got) > 13, set(got)), (True, {1}), (name, got))
+
+    def test_long_names_stay_on_the_page(self):
+        """A table that is wider than the page loses its last columns in the PDF."""
+        for n, name in enumerate(('{0}/{0}_from_the_second_scan_b3lyp_631gd_opt_freq.log', 'step_one_of_the_long_way/{0}/{0}_b3lyp_631gd_opt_freq.log', '{0}_from_the_second_scan_b3lyp_631gd_opt_freq.log')):
+            with self.subTest(name):
+                for state, E, turn, freq in (('R', -3158., 180, 50.), ('TS', -3157.97, 120, -600.), ('P', -3158.01, 60, 60.)):
+                    gau(self.at('in%d' % n, name.format(state)), E, '# opt%s freq b3lyp/6-31g(d)' % ('=(ts,calcfc)' * (state == 'TS')), chain(turn), ZPE=.13, dH=.14, dG=.1, freqs=(freq, 900.))
+                gau(self.at('in%d' % n, 'old', 'that_broke_off_%s.log' % ('x' * 150)), -1., end=False)
+                p = qp.run(self.at('in%d' % n), output=self.at('out%d' % n), formats=['html'])
+                page = self.browser.new_page(viewport={'width': 680, 'height': 1000})
+                self.addCleanup(page.close)
+                page.goto(pathlib.Path(p.outputs['html']).as_uri())
+                page.emulate_media(media='print')
+                over = page.evaluate("""() => { const edge = document.querySelector('main').getBoundingClientRect().right; return [...document.querySelectorAll('.si table')].map(t => Math.round(t.getBoundingClientRect().right - edge)) }""")
+                self.assertEqual((len(over), max(over + [0])), (2, 0))
+                self.assertEqual(set(page.eval_on_selector_all('.si small', LAST_NUMBER)), {1})
+
     def test_copied_coordinates(self):
         page = self.start()
         page.click('#example')
@@ -941,6 +1021,45 @@ class Clicks:
         d.value.save_as(path)
         with open(path, 'rb') as f:
             return name, f.read()
+
+    def test_the_letters_stay_sharp(self):
+        """Safari draws a page at its own size and stretches that, if the frame around it is scaled. So the paper scales itself."""
+        page = self.start('--gui', self.reaction())
+        self.opened()
+        main = lambda: self.place(self.paper().query_selector('main'))
+        for width, scale in ((1097, .888), (1300, 1.144), (1440, 1.32), (1920, 1.35)):
+            with self.subTest(width=width):
+                page.set_viewport_size({'width': width, 'height': 700})
+                self.assertEqual(page.evaluate('getComputedStyle(frame).transform'), 'none')
+                self.becomes(lambda: page.evaluate('Number(scale)'), scale)
+                self.paper().evaluate('scrollTo(0, 0)')
+                (left, top, right, _), stage = main(), page.evaluate('() => { const r = stage.getBoundingClientRect(); return [r.left, r.top, r.right] }')
+                self.assertAlmostEqual(right - left, scale * 210 / 25.4 * 96, delta=2)
+                self.assertAlmostEqual(left - stage[0], stage[2] - right, delta=18)                     # in the middle, beside the bar for scrolling
+                self.assertAlmostEqual(top - stage[1], scale * 24, delta=1)
+                self.paper().evaluate('scrollTo(0, 1e6)')
+                self.assertAlmostEqual(700 - main()[3], scale * 48, delta=2)                            # and nothing is below it
+        heading = self.paper().query_selector('h2:has-text("Results")')
+        heading.evaluate('e => scrollTo(0, scrollY + e.getBoundingClientRect().top)')
+        for width, scale in ((1300, 1.144), (1097, .888), (1440, 1.32)):
+            page.set_viewport_size({'width': width, 'height': 700})
+            self.becomes(lambda: page.evaluate('Number(scale)'), scale)
+            self.assertAlmostEqual(self.place(heading)[1], page.evaluate('stage.getBoundingClientRect().top'), delta=3)      # what was read stays where it was
+        page.emulate_media(media='print')
+        self.assertIn(self.paper().evaluate('getComputedStyle(document.body).transform'), ('none', ''))         # Firefox says nothing about what is not to be seen
+
+    def test_the_box_of_a_number_goes_with_the_mouse(self):
+        page = self.start('--gui', self.reaction())
+        self.opened()
+        box, number = (lambda: self.paper().is_visible('#from')), self.paper().query_selector('td [data-k]')
+        number.hover()
+        self.becomes(box, True)
+        page.mouse.move(100, 200)                                               # a fast hand is out of the paper at once
+        self.becomes(box, False)
+        number.click()                                                          # after a click it stays
+        page.mouse.move(100, 200)
+        page.wait_for_timeout(300)
+        self.assertTrue(box())
 
     def test_a_browser_that_does_not_hand_out_what_it_draws(self):
         """Against fingerprinting, Firefox can give stripes instead. They must not get into the Word file. Safari without graphics stops with an error."""

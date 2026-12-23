@@ -54,7 +54,7 @@ from bisect import bisect_right
 from collections import Counter, namedtuple
 from html.parser import HTMLParser
 
-__version__ = '1.0.2'
+__version__ = '1.0.3'
 
 EH_KCAL = 627.5094740631          # CODATA 2018
 EH_KJ = 2625.4996394799
@@ -3315,7 +3315,7 @@ def draw_spectrum(st, width=16.):
     got = [(s.core.freqs, s.core.ir, s.share if s.share is not None else 1.) for s in st.states if s.core and s.core.ir and any(s.core.ir)]
     if not got or sum(w for *_, w in got) < .99:
         return None
-    lo, hi, W, H, left, top, base = 400, 4000, WIDE, 128, 36, 6, 104
+    lo, hi, W, H, left, right, top, base = 400, 4000, WIDE, 128, 36, WIDE - 8, 6, 104
     xs = [hi - (hi - lo) * k / 900 for k in range(901)]
     curve = [0.] * len(xs)
     for freqs, inten, w in got:
@@ -3329,12 +3329,12 @@ def draw_spectrum(st, width=16.):
     most = max(curve) * 1.18
 
     def x(v):
-        return left + (hi - v) / (hi - lo) * (W - left - 6)
+        return left + (hi - v) / (hi - lo) * (right - left)
 
     def y(v):
         return base - v / most * (base - top)
 
-    out = y_axis(left, top, base, 0, most, 'ε (L mol⁻¹ cm⁻¹)', y) + [line(left, base, W - 6, base, INK)]
+    out = y_axis(left, top, base, 0, most, 'ε (L mol⁻¹ cm⁻¹)', y) + [line(left, base, right, base, INK)]
     for v in range(4000, 399, -400):
         out += [line(x(v), base, x(v), base + 3, INK), words(x(v), base + 11, str(v))]
     out.append(words((left + W) / 2, H - 2, 'Wavenumber (cm⁻¹)', 8))
@@ -4139,6 +4139,7 @@ td{vertical-align:top}
 th:first-child,td:first-child,.l{text-align:left}
 td.l{overflow-wrap:break-word}
 small{display:block;font-size:82%;line-height:1.2;color:var(--grey);overflow-wrap:anywhere}
+td nobr{display:inline-block;max-width:120mm;white-space:normal;overflow-wrap:break-word}td small nobr{display:inline;overflow-wrap:anywhere} /* a table must stay on the page */
 tr{break-inside:avoid}
 .note{font-size:7.4pt;color:var(--grey);margin:2pt 0 0}
 ul{margin:0 0 6pt;padding-left:11pt}
@@ -4183,10 +4184,11 @@ function line(tag,text){var e=document.createElement(tag);e.textContent=text;ret
 function open(el){var d=data[el.dataset.k],r=el.getBoundingClientRect();box.textContent='';
 box.appendChild(line('b',d.value+(d.how?'  =  '+d.how:'')));
 var file='';d.from.forEach(function(f){if(f[0]!==file)box.appendChild(line('div',file=f[0]));var e=line('p','');if(f[1])e.appendChild(line('i',f[1]));e.appendChild(line('code',f[2]));box.appendChild(e)});
-box.hidden=false;box.style.left=box.style.top=0;var page=document.documentElement,w=box.offsetWidth,h=box.offsetHeight;
-box.style.left=scrollX+Math.max(8,Math.min(r.left,page.clientWidth-w-12))+'px';box.style.top=scrollY+(r.bottom+h+12<page.clientHeight?r.bottom+7:Math.max(8,r.top-h-7))+'px'}
+box.hidden=false;box.style.left=box.style.top=0;var page=document.documentElement,at=box.getBoundingClientRect(),k=parseFloat(getComputedStyle(document.body).transform.slice(7))||1; // the window shows the paper at some scale
+box.style.left=(Math.max(8,Math.min(r.left,page.clientWidth-at.width-12))-at.left)/k+'px';box.style.top=((r.bottom+at.height+12<page.clientHeight?r.bottom+7:Math.max(8,r.top-at.height-7))-at.top)/k+'px'}
 var kept=null;
 document.addEventListener('mouseover',function(e){var t=e.target.closest('[data-k]');if(t&&!kept)open(t);else if(!t&&!kept&&!box.contains(e.target))box.hidden=true});
+document.documentElement.addEventListener('mouseleave',function(){if(!kept)box.hidden=true});
 document.addEventListener('click',function(e){var t=e.target.closest('[data-k]');if(t){open(t);kept=t}else if(!box.contains(e.target)){kept=null;box.hidden=true}});
 document.addEventListener('keydown',function(e){if(e.key==='Escape'){kept=null;box.hidden=true}})})()
 '''
@@ -4210,7 +4212,7 @@ def rich(s):
     s = re.sub(r'\^\{(\d+)([\d,–]*)\}', r'<sup><a href="#r\1">\1\2</a></sup>', s)
     s = re.sub(r'\^\{([^}]*)\}', r'<sup>\1</sup>', s)
     s = re.sub(r'_\{([^}]*)\}', r'<sub>\1</sub>', s)
-    s = re.sub(r'~\{([^}]*)\}', r'<small>\1</small>', s)
+    s = re.sub(r'~\{([^}]*)\}', lambda m: '<small>%s</small>' % re.sub(r'(:\d+)$', r'<wbr>\1', m[1]), s)           # a long name breaks before the number of the line
     # long names may break after a slash only
     s = re.sub(r'(?<![^\s(>])(?!https?:)[^\s<>/]+(?:/{1,2}[^\s<>/]+)+', lambda m: re.sub(r'([^/]+)', r'<nobr>\1</nobr>', m.group()).replace('/<', '/<wbr><'), s)
     return ITALIC.sub(r'<i>\1</i>', BOLD.sub(r'<b>\1</b>', s))
@@ -4735,12 +4737,18 @@ def docx(d, pictures=()):
     def table(number, caption, head, rows, note, wide):
         para('Caption', text('**Table %s.** %s' % (number, caption)), '<w:keepNext/><w:spacing w:before="200" w:after="60"/>')
         left = [is_text([r[k] for r in rows]) for k in range(len(head))]
-        room = []                                               # points each column asks for: 8 pt text over 5.5 pt text
+        room, least = [], []                                    # points each column asks for, 8 pt text over 5.5 pt text; and those without which a word breaks
         for k in range(len(head)):
             cells = [plain(x).partition('~{') for x in [head[k]] + [r[k] for r in rows]]
-            room.append(max([14.] + [6 + max(4.7 * len(re.sub(r'[*{}^_]', '', a)), min(3. * len(b), 96)) for a, _, b in cells]))
+            cells = [(re.sub(r'[*{}^_]', '', a), b) for a, _, b in cells]
+            word = 6 + 1.12 * max([text_width(w, 8) for a, _ in cells for w in a.split()] or [0.])                         # the head is bold
+            room.append(max([14., word] + [6 + max(4.7 * len(a), min(3. * len(b), 96)) for a, b in cells]))
+            least.append(min(word, 220.))
         width = int(20 * min(TEXT_WIDTH, max(sum(room), TEXT_WIDTH if wide or len(head) > 5 else 84 * len(head))))
         narrow = [min(x, 220.) for x in room]
+        spare = width / 20 - sum(least)
+        if 0 < spare < sum(narrow) - sum(least):                # the page is too narrow: long texts and the small names give way, no number does
+            narrow = [a + (x - a) * spare / (sum(narrow) - sum(least)) for a, x in zip(least, narrow)]
         shares = [int(width * x / sum(narrow)) for x in narrow]
         body.append('<w:tbl><w:tblPr><w:tblW w:w="%d" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="8" w:space="0" w:color="191919"/>'
                     '<w:bottom w:val="single" w:sz="8" w:space="0" w:color="191919"/></w:tblBorders><w:tblLayout w:type="fixed"/>'
@@ -5320,7 +5328,7 @@ ul{margin:0;padding:0;list-style:none}
 .foot button{width:100%;height:36px}
 .wrong{margin:12px 0 0;color:var(--wrong);font-size:13px;line-height:18px;overflow-wrap:anywhere}
 #stage{position:relative;overflow:hidden;background:var(--stage)}
-#stage iframe{position:absolute;left:0;top:0;width:calc(100%/var(--scale));height:calc(100%/var(--scale));transform:scale(var(--scale));transform-origin:0 0;border:0;background:var(--stage)}
+#stage iframe{position:absolute;left:0;top:0;width:100%;height:100%;border:0;background:var(--stage)}
 .sheet{position:absolute;left:50%;top:32px;bottom:-16px;width:min(794px,100% - 64px);transform:translateX(-50%);display:flex;flex-direction:column;align-items:flex-start;padding:min(18vh,144px) 80px 0;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.1)}
 .sheet h1{max-width:13em;margin:0 0 16px;font-size:32px;line-height:38px;font-weight:500;letter-spacing:-.01em;text-wrap:balance}
 .sheet p{max-width:31em;margin:0 0 24px;color:var(--second);font-size:15px;line-height:24px}
@@ -5422,12 +5430,13 @@ for(const [button,input] of [['pickfolder','folderinput'],['pickfiles','filesinp
 
 // ---- the paper
 function accept(got){shown=got;spec=got.spec;store(good=JSON.stringify(spec));$('again').hidden=$('get').hidden=false;$('where').textContent=got.place||got.name;document.title=got.name+' · QM2Paper';$('empty').hidden=true;wrong();panel();preview()}
-// the paper as wide as there is room for, scaled from outside: with zoom inside, Firefox misplaces the text of the figures
-function fit(){const w=stage.clientWidth;stage.style.setProperty('--scale',w>720?Math.min(1.35,Math.max(.7,(w-56)/794)).toFixed(3):1)}
-fit();new ResizeObserver(fit).observe(stage);
 // always the same frame: Safari forgets what can be undone when one comes, goes or loads. It is written at once, so nothing is seen in between
-const frame=h('iframe.off',{title:'The paper',name:'paper'+Math.random()});stage.append(frame); // Safari gives a frame of the same name its old address back, after the paper is in it
-function preview(){const w=frame.contentWindow,d=w.document,y=frame.className?0:w.scrollY;d.open();d.write(shown.page);d.close();w.scrollTo(0,y);frame.className='';
+const frame=h('iframe.off',{title:'The paper',name:'paper'+Math.random()}),size=h('style',{media:'screen'});let scale=1;stage.append(frame); // Safari gives a frame of the same name its old address back, after the paper is in it
+// the paper as wide as there is room for. It scales itself: Safari draws the page of a scaled frame at its own size and stretches that, and with zoom Firefox misplaces the text of the figures
+function fit(){const w=stage.clientWidth,page=frame.contentWindow,y=page.scrollY/scale;scale=w>760?Math.min(1.35,Math.max(.7,(w-56)/794)).toFixed(3):1;
+size.textContent=scale===1?'':'body{position:absolute;width:calc(100%/'+scale+');transform:scale('+scale+');transform-origin:0 0}main{width:210mm}';page.scrollTo(0,y*scale)}
+fit();new ResizeObserver(fit).observe(stage);
+function preview(){const w=frame.contentWindow,d=w.document,y=frame.className?0:w.scrollY;d.open();d.write(shown.page);d.close();d.head.append(size);w.scrollTo(0,y);frame.className='';
 w.addEventListener('click',e=>{const a=e.target.closest('a[href^="#"]');if(a){e.preventDefault();d.getElementById(a.hash.slice(1)).scrollIntoView()}}); // it has no address of its own to go to
 w.addEventListener('keydown',paperkey);w.addEventListener('dragover',above);w.addEventListener('dragleave',e=>{if(!e.relatedTarget)over(false)});w.addEventListener('drop',e=>{if(!files(e))return;e.preventDefault();dispatchEvent(new DragEvent('drop',{dataTransfer:e.dataTransfer}))})}
 function change(run,now){typed=!now||edits!==made&&typed;run();edits++;store(JSON.stringify(spec));clearTimeout(timer);timer=setTimeout(update,now?0:350)}
@@ -5446,7 +5455,7 @@ const checks=shown.sets.flatMap(g=>g.checks);if(checks.length)lines.push(h('sect
 const out=spec.sets.flatMap(s=>s.states.filter(x=>x.unused&&!s.states.some(y=>y.unused&&needs(y,x))).map(x=>[s,x])),left=shown.left; // what was left out stays in the input, with a mark
 if(left.length||out.length)lines.push(h('section',{key:'left'},h('h2',{},'Not used',h('span',{},left.length+out.length)),h('ul',{},
 out.map(([s,x])=>h('li.item',{key:spec.sets.indexOf(s)+' '+x.label},h('b',{},(spec.sets.length>1&&s.name?s.name+', ':'')+x.label),h('button',{type:'button',onclick:()=>change(()=>{for(const y of s.states)if(y===x||needs(x,y))delete y.unused},1)},'Put back'),'left out by hand')),
-left.map(l=>h('li.item',{key:'file '+l.file},h('b',{},l.file+(l.line?':'+l.line:'')),h('span',{}),l.why)))));
+left.map(l=>h('li.item',{key:'file '+l.file},h('b',{},l.file,l.line>0&&h('wbr'),l.line>0&&':'+l.line),h('span',{}),l.why)))));
 renew(side,lines.flat())}
 side.addEventListener('focusout',()=>setTimeout(()=>{if(shown&&edits===made&&!dragging)panel()})); // a field that is left says what the paper says
 const needs=(sum,x)=>(sum.sum||[]).includes(x.label);
@@ -5454,7 +5463,7 @@ function set(g){const i=g.at,s=spec.sets[i],find=l=>s.states.find(x=>x.label===l
 const order=()=>{const parts=s.states.filter(x=>s.states.some(y=>needs(y,x))),all=s.states.filter(x=>!parts.includes(x)),out=rows.map(r=>r.entry); // the molecules of the sums, and the rows
 all.forEach((x,k)=>{if(!out.includes(x))out.splice(k?out.indexOf(all[k-1])+1:0,0,x)});s.states=[...parts,...out];delete s['//order as found']}; // a row that is not shown stays after the one it follows
 const box=h('div.rows',{},rows.map(r=>row(s,rows,r,order)));
-const ref=g.reference&&choice('Relative to',g.states.map(x=>x.label),g.reference,v=>s.reference=v,'ref'+i);
+const ref=g.reference&&choice('Relative to',g.states.map(x=>x.label),g.reference,v=>s.reference=rows.find(r=>r.label===v).entry.label,'ref'+i); // which may have another name by now
 return h('section',{key:'set '+i},h('div.head',{},shown.sets.length>1?h('input.bare',{type:'text',value:s.name,'data-key':'set'+i,'aria-label':'Name of the set',oninput:e=>change(()=>{s.name=e.target.value})}):h('h2',{},g.type==='molecules'||g.type==='single'?'Molecules':'States'),
 g.states.length>1&&h('select',{'aria-label':'Kind of set',onchange:e=>change(()=>{s.type=e.target.value;delete s.reference},1)},Object.entries(TYPES).map(([v,t])=>h('option',{value:v,selected:v===g.type},t)))),box,
 h('div.pair',{},g.energies.length>1&&choice('Energy',g.energies.map(a=>[a,NAMES[a]]).reverse(),g.energy,v=>s.energy=v,'energy'+i),ref&&choice('Unit',F.units,g.unit,v=>s.unit=v,'unit'+i)),
@@ -5473,7 +5482,8 @@ function drag(p,e,rows,r,order){p.preventDefault();const box=e.parentNode,sheet=
 let at=rows.indexOf(r),moved=0,last=p,seen=sheet.scrollTop;const from=at;e.classList.add('moving');dragging=true;hold();
 const move=q=>{last=q;const y=q.clientY+sheet.scrollTop-y0;e.style.transform='translateY('+(y-moved*32)+'px)';const to=Math.max(0,Math.min(rows.length-1,from+Math.round(y/32)));
 if(to!==at){rows.splice(at,1);rows.splice(to,0,r);const others=[...box.querySelectorAll('.row')].filter(x=>x!==e);box.insertBefore(e,others[to]||null);hold();at=to;moved=to-from;e.style.transform='translateY('+(y-moved*32)+'px)'}};
-const run=setInterval(()=>{const y=last.clientY,way=Math.sign(y-p.clientY);if(way<0?y<$('top').offsetHeight+32:y>innerHeight-32)sheet.scrollTop+=8*way; // at the edge the list runs on
+const run=setInterval(()=>{const y=last.clientY,way=Math.sign(y-p.clientY),top=$('top').offsetHeight,list=box.getBoundingClientRect(); // at the edge the list runs on, while there is more of it
+if(way<0?y<top+32&&list.top<top:y>innerHeight-32&&list.bottom>innerHeight)sheet.scrollTop+=8*way;
 if(sheet.scrollTop!==seen){seen=sheet.scrollTop;move(last)}},16);
 const end=()=>{dragging=false;clearInterval(run);removeEventListener('pointermove',move);removeEventListener('pointerup',end);removeEventListener('pointercancel',end);e.classList.remove('moving');e.style.transform='';if(at!==from)change(order,1)};
 addEventListener('pointermove',move);addEventListener('pointerup',end);addEventListener('pointercancel',end)}

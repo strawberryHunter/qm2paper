@@ -2485,6 +2485,17 @@ class Figures(Folder):
         self.assertEqual(sorted(got), ['conformers', 'spectrum', 'structures'])
         self.assertIn('Population', got['conformers'].svg)
 
+    def test_no_text_is_cut_at_the_edge(self):
+        for name, E, turn in (('a', -158., 180), ('b', -157.999, 60)):
+            gau(self.at(name + '.log'), E, '# opt freq b3lyp/6-31g(d)', chain(turn), ZPE=.13, dH=.14, dG=.1, freqs=(300., 1500., 3000.))
+        for spec in ({'folder': self.dir}, {'energy': 'G', 'states': {'a very long name of a reactant': 0, 'TS': 121.4, 'a very long name of a product': -105.2}}):
+            for kind, f in self.draw(spec).items():
+                edge = float(re.search(r'viewBox="0 0 ([\d.]+)', f.svg)[1])
+                for x, size, anchor, s in re.findall(r'<text x="([-\d.]+)" y="[-\d.]+" font-size="([\d.]+)" text-anchor="(\w+)"(?! transform)[^>]*>(.*?)</text>', f.svg):
+                    w = qp.text_width(re.sub('<[^>]+>', '', s), float(size))
+                    left = float(x) - {'start': 0, 'middle': w / 2, 'end': w}[anchor]
+                    self.assertTrue(left > 1 and left + w < edge - 1, (kind, s, left, left + w, edge))
+
     def test_the_molecules_of_a_sum_are_drawn_next_to_each_other(self):
         gau(self.at('water.log'), -76.4, atoms=WATER)
         gau(self.at('butane.log'), -158.0, atoms=chain(180))
@@ -3040,6 +3051,22 @@ class Output(Reaction):
         for _, target in rels:
             self.assertTrue(target.startswith('http') or 'word/' + target in parts, target)
         self.assertEqual(sum(n.endswith('.svg') for n in parts), 2)
+
+    def test_numbers_in_word_tables_are_whole(self):
+        """The names of the files stand under them. Long names get what is left, and no number breaks."""
+        for name, E, turn, freq in (('R', -158., 180, 50.), ('TS', -157.97, 120, -600.), ('P', -158.01, 60, 60.)):
+            gau(self.at('in', name + '_from_the_second_scan_b3lyp_631gd_opt_freq.log'), E, '# opt%s freq b3lyp/6-31g(d)' % ('=(ts,calcfc)' * (name == 'TS')), chain(turn), ZPE=.13, dH=.14, dG=.1, freqs=(freq, 900.))
+        qp.run(self.at('in'), output=self.at('out'), formats=['docx'])
+        with zipfile.ZipFile(self.at('out', 'paper.docx')) as z:
+            tables = re.findall('<w:tbl>.*?</w:tbl>', z.read('word/document.xml').decode())
+        self.assertEqual(len(tables), 2)
+        for t in tables:
+            widths = [int(x) / 20 for x in re.findall('<w:gridCol w:w="([0-9]+)"', t)]
+            self.assertLessEqual(sum(widths), qp.TEXT_WIDTH)
+            for row in re.findall('<w:tr>.*?</w:tr>', t):
+                for width, cell in zip(widths, re.findall('<w:tc>.*?</w:tc>', row)):
+                    for word in ''.join(re.findall('<w:t [^>]*>([^<]*)', cell.partition('<w:br/>')[0])).split():
+                        self.assertLessEqual((1.1 if '<w:b/>' in cell else 1.02) * qp.text_width(word, 8) + 6, width, (word, widths))
 
     def test_a_reference_stays_on_one_page_in_word(self):
         self.run_()
