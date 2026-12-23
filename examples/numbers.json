@@ -1,0 +1,6 @@
+{
+  "title": "A two-step reaction",
+  "energy": "G",
+  "unit": "kcal/mol",
+  "states": {"R": 0, "TS1": 17.4, "IM": 5.2, "TS2": 12.8, "P": -6.1}
+}

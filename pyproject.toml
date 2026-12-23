@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qm2paper"
+dynamic = ["version"]
+description = "Turns a folder of quantum chemistry outputs into a paper: figures, tables, methods, references, and the source line of every number"
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "MIT"}
+keywords = ["quantum chemistry", "computational chemistry", "DFT", "Gaussian", "ORCA", "NWChem", "Psi4", "xTB"]
+classifiers = [
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
+
+[project.scripts]
+qm2paper = "qm2paper:main"
+
+[tool.setuptools]
+py-modules = ["qm2paper"]
+
+[tool.setuptools.dynamic]
+version = {attr = "qm2paper.__version__"}

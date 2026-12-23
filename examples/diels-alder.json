@@ -1,0 +1,13 @@
+{
+  "title": "Diels–Alder reaction of butadiene and ethylene",
+  "authors": "A. Author, B. Author",
+  "folder": "diels-alder",
+  "energy": "G",
+  "states": [
+    {"label": "butadiene", "files": "butadiene.out.gz"},
+    {"label": "ethylene", "files": "ethylene.out.gz"},
+    {"label": "Reactants", "sum": ["butadiene", "ethylene"]},
+    {"label": "TS", "files": "TS.out.gz"},
+    {"label": "Cyclohexene", "files": "cyclohexene.out.gz"}
+  ]
+}

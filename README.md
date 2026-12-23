@@ -1,0 +1,160 @@
+# QM2Paper
+
+Give it a folder of quantum chemistry outputs and get a paper back: energy profile, structures, IR spectrum, tables, a methods section with its references, and the supporting information. Every number shows the file and line it was read from.
+
+![QM2Paper in the browser](docs/window.png)
+
+It reads **Gaussian** (98 to 16), **ORCA** (2.6 to 6.1), **NWChem** (6 and 7), **Psi4** (1.0 and newer), **QUICK** and **xTB** (6) and writes **PDF, Word and HTML**, the figures as SVG and PNG, the numbers as CSV, the structures as XYZ, and its own input as JSON. It is a single file that needs Python 3.8 or newer and nothing else. Your files stay on your computer.
+
+[한국어](#한국어)
+
+## Install
+
+Download `qm2paper.py` and run it with `python3 qm2paper.py` (`py qm2paper.py` on Windows), or install the command:
+
+```bash
+pip install .
+```
+
+The PDF and the PNG figures are drawn by Chrome, Edge or Chromium. Without one of them everything else is still written, and `paper.html` can be printed to a PDF from any browser.
+
+## Use
+
+### In the browser
+
+```bash
+qm2paper
+```
+
+Drop a folder on the page. At the left you can rename, reorder and leave out states, and choose the energy, the unit, the zero of the scale, the level of theory and, if your frequency jobs offer more than one, the temperature. The paper follows at the right. Point at a number to see where it comes from.
+
+On a remote machine, `qm2paper` prints the `ssh` command that brings the page to your own computer.
+
+### On the command line
+
+```bash
+qm2paper examples/diels-alder
+qm2paper my_reaction --energy G --unit kJ/mol --title "My title" -o my_paper
+```
+
+The files go to `diels-alder_paper` and `my_paper`. `qm2paper --help` lists all options.
+
+### With a JSON file
+
+For names, order and text of your own:
+
+```json
+{
+  "title": "Diels–Alder reaction of butadiene and ethylene",
+  "authors": "A. Author, B. Author",
+  "folder": "diels-alder",
+  "energy": "G",
+  "states": [
+    {"label": "butadiene", "files": "butadiene.out.gz"},
+    {"label": "ethylene", "files": "ethylene.out.gz"},
+    {"label": "Reactants", "sum": ["butadiene", "ethylene"]},
+    {"label": "TS", "files": "TS.out.gz"},
+    {"label": "Cyclohexene", "files": "cyclohexene.out.gz"}
+  ]
+}
+```
+
+```bash
+qm2paper examples/diels-alder.json
+cat examples/diels-alder.json | qm2paper -
+```
+
+Numbers without any output files work as well:
+
+```json
+{"energy": "G", "unit": "kcal/mol", "states": {"R": 0, "TS1": 17.4, "IM": 5.2, "TS2": 12.8, "P": -6.1}}
+```
+
+Every result folder holds a `paper.json` with all names and choices filled in. Edit it and run `qm2paper` on it to get the changed paper. Files in that folder that you changed yourself, such as `paper.docx`, are never overwritten: the new ones are written next to them as `paper-2.docx`.
+
+### From Python
+
+```python
+import qm2paper
+
+p = qm2paper.run("examples/diels-alder", unit="kJ/mol")      # or a JSON file, or a dict with the same keys
+
+for s in p.sets[0].states:
+    print(s.label, round(s.dE, 1))
+    for file, line, text in s.dE.sources:
+        print("   ", file, line, text)
+print(p.outputs["pdf"])
+```
+
+## JSON keys
+
+All keys are optional. A folder, files or numbers are enough.
+
+| Key | Value |
+|---|---|
+| `folder`, `files` | where the outputs are, relative to the JSON file; `files` takes names, folders or patterns such as `"ts*/*.log"`, and `"a.log#2"` for the second job in a file |
+| `states` | list of states in the order they should appear, see below |
+| `sets` | several figures and tables in one paper: a list of `{"name": …, "states": …}`, each with its own `type`, `energy`, `unit` and so on |
+| `type` | `reaction`, `conformers`, `isomers` or `molecules` |
+| `energy` | `G`, `H`, `E0` (E + ZPE) or `E` |
+| `unit` | `kcal/mol`, `kJ/mol`, `eV` or `meV` |
+| `numbers_in` | unit of the numbers you typed in, `hartree` included. Without it, energies that are all negative and have more than three decimals are total energies in hartree, and all others are relative energies in `unit` |
+| `level` | level of theory of the electronic energies, such as `"M06-2X/def2-TZVP"`; `"M06-2X/def2-TZVP//B3LYP/6-31G(d)"` names that of the structures too |
+| `reference` | the state that is set to zero |
+| `temperature` | in K, for populations, and to choose between frequency jobs at several temperatures |
+| `quasi_harmonic` | `true` for quasi-harmonic entropies |
+| `standard_state` | `1 atm`, which leaves the pressure as it is in the frequency jobs, or `1 M` |
+| `exclude` | files to leave out |
+| `title`, `authors`, `affiliation`, `abstract`, `introduction`, `discussion`, `conclusion`, `acknowledgments` | your own text; title and abstract are written for you if they are missing |
+| `output`, `formats` | where to write, and which of `pdf`, `docx`, `html`, `csv`, `xyz`, `svg`, `png` |
+
+A state is an object with a `label` and one of these:
+
+| Key | Value |
+|---|---|
+| `files` | the outputs of this state |
+| `G`, `H`, `E0`, `E` | a number, total or relative (see `numbers_in`), or one with a unit of its own such as `"72.8 kJ/mol"` |
+| `dG`, `dH`, `dE0`, `dE` | a relative number |
+| `sum` | labels of states that are added up, such as separate reactants |
+
+A number next to `files` takes the place of the one in the files. `"degeneracy": 2` counts a conformer twice, and `"ts": true` marks a transition state whose name does not say so. Keys that begin with `//` are notes for yourself and are kept in `paper.json`.
+
+## How the files are read
+
+- Jobs on the same geometry belong to one state, whatever the files are called. The name comes from the file or its folder: `TS1/opt.log`, `TS1_freq.log`. One file may hold several jobs or structures (`--Link1--`, `$new_job`, several tasks).
+- Structures with the same atoms and charge in one folder share a figure and a table. With a transition state, or with names such as R and P, they make a reaction, otherwise a set of conformers or isomers.
+- The order along a reaction comes from names such as R, TS1, IM1 and P, or from numbers in front of the names (`1_cis`, `2_ts`, `3_trans`). `TS1_r` and `TS1_f` are the two ends of a reaction path. `endo-TS` and `exo-TS`, or `TS1a` and `TS1b`, become two pathways in one figure. If no name says which side is the reactant, the paper tells you which one was taken.
+- Separate molecules are added up when that gives the atoms of the other states. Of several conformers of such a molecule the most stable one counts.
+- The electronic energy is taken at the best level that all states of the figure have. Zero-point and thermal corrections come from the frequency jobs, so a structure without one is not in a figure of Gibbs energies. A pair of single points with and without solvent gives the solvation energy.
+- Structures that were optimised at several levels are not mixed: one level is used, and the paper names the others so that you can ask for them with `level`.
+- Of frequency jobs at several temperatures, those at the temperature that most structures have are used, and at a tie those nearest to 298.15 K.
+- Conformers that ended in the same minimum are counted once.
+- Unfinished jobs, scans, reaction paths, excited states and files that do not fit are left out. The paper lists each of them with the reason.
+- **To check** names what a referee would ask about: imaginary modes, spin contamination, mixed versions, missing dispersion, soft modes.
+
+Read the paper before you send it on. The methods text says what the outputs say, and cannot know why you chose a method.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+## License
+
+MIT. The files in `tests/data` come from cclib and QUICK and keep their own licenses, see [tests/data/README.md](tests/data/README.md).
+
+## 한국어
+
+양자화학 계산 결과 폴더를 넣으면 에너지 그래프, 구조 그림, 표, 계산 방법, 참고문헌이 들어간 논문(PDF, Word)이 나옵니다. 모든 숫자에 원본 파일과 줄 번호가 붙습니다.
+
+```bash
+python3 qm2paper.py                  # 브라우저 화면이 열립니다. 폴더를 끌어다 놓으면 됩니다.
+python3 qm2paper.py 내_계산_폴더       # 명령줄에서 바로 만듭니다.
+python3 qm2paper.py input.json       # 이름, 순서, 제목을 JSON으로 정합니다.
+```
+
+- Python 3.8 이상만 있으면 됩니다. 따로 설치할 것은 없습니다.
+- 계산 파일 없이 숫자만 있어도 됩니다: `{"energy": "G", "states": {"R": 0, "TS": 17.4, "P": -6.1}}`
+- 결과 폴더의 `paper.json`을 고쳐서 다시 실행하면 고친 논문이 나옵니다. 직접 고친 파일은 덮어쓰지 않습니다.
+- 쓰지 않은 파일은 이유와 함께 논문 끝에 적힙니다.
