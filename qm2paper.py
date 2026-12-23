@@ -54,7 +54,7 @@ from bisect import bisect_right
 from collections import Counter, namedtuple
 from html.parser import HTMLParser
 
-__version__ = '1.0.1'
+__version__ = '1.0.2'
 
 EH_KCAL = 627.5094740631          # CODATA 2018
 EH_KJ = 2625.4996394799
@@ -4144,7 +4144,7 @@ tr{break-inside:avoid}
 ul{margin:0 0 6pt;padding-left:11pt}
 li{margin:0 0 2pt}
 ol{margin:0;padding-left:16pt;font-size:8.6pt;line-height:1.3}
-ol li{margin:0 0 2.5pt;padding-left:2pt;overflow-wrap:anywhere}
+ol li{margin:0 0 2.5pt;padding-left:2pt;overflow-wrap:anywhere;break-inside:avoid}
 a{color:inherit;text-decoration:none}
 .si{break-before:page}
 .si table{font-size:7.2pt}
@@ -4167,6 +4167,13 @@ padding:9px 12px;font:12px/1.45 Arial,Helvetica,sans-serif;text-align:left}
 ol a:hover{text-decoration:underline}}
 @media screen and (max-width:760px){main{margin:16px;max-width:none}.cols,.xyz{column-count:1}.tab{overflow-x:auto}}
 @media print{#from{display:none}}
+/* a heading takes the next lines along: Safari and Firefox do not know "break-after: avoid" */
+@supports (-webkit-nbsp-mode:space) or (-moz-appearance:none){h2,h3,.cap{break-inside:avoid}h2:after,h3:after{content:"";display:block;height:32pt;margin-bottom:-32pt}
+@media print{.cap:after{content:"";display:block;height:32pt;margin-bottom:-32pt}}}
+/* Safari prints no columns, and cuts through the lines of what is in some. It tears the rows of tables: there a number reaches over its source */
+@supports (-webkit-nbsp-mode:space){@media print{.cols,.xyz{column-count:auto}.xyz:after{content:"";display:block;clear:both}
+.xyz pre{float:left;width:calc((100% - 10mm)/3);margin-right:5mm}.xyz pre:nth-child(3n){margin-right:0}.xyz pre:nth-child(3n+1){clear:left}
+.si tr:has(small) td:before{content:"";display:inline-block;width:1px;height:2.25em;margin:0 -1px -1.25em 0;vertical-align:text-top}}}
 @page{size:A4;margin:16mm 15mm 17mm;@bottom-center{content:counter(page);font:8pt Arial,Helvetica,sans-serif;color:#666}}
 '''
 
@@ -4806,7 +4813,7 @@ def docx(d, pictures=()):
                 '<w:num w:numId="%d"><w:abstractNumId w:val="%d"/></w:num>' % (n, n) for n in (1, 2))),
         'word/styles.xml': '<w:styles %s><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman" w:eastAsia="Batang"/>'
         '<w:sz w:val="22"/><w:lang w:val="en-US" w:eastAsia="ko-KR"/></w:rPr></w:rPrDefault></w:docDefaults>%s</w:styles>' % (SPACES, ''.join((
-            style('Normal', '', gaps(0, 120, 300), title='Normal'),
+            style('Normal', '', '<w:widowControl/>' + gaps(0, 120, 300), title='Normal'),
             style('Title', SANS + '<w:b/><w:sz w:val="34"/>', gaps(0, 160, 252), title='Title'),
             style('Author', SANS + '<w:sz w:val="21"/>', gaps(0, 40, 252)),
             style('Affiliation', SANS + '<w:color w:val="666666"/><w:sz w:val="18"/>', gaps(0, 80, 252)),
@@ -4818,7 +4825,7 @@ def docx(d, pictures=()):
             style('TableText', SANS + '<w:sz w:val="16"/>', gaps(24, 24)),
             style('Note', SANS + '<w:color w:val="666666"/><w:sz w:val="15"/>', gaps(40, 160)),
             style('ListItem', '', '<w:numPr><w:numId w:val="1"/></w:numPr>' + gaps(0, 60, 276)),
-            style('Reference', '<w:sz w:val="20"/>', '<w:numPr><w:numId w:val="2"/></w:numPr>' + gaps(0, 60, 252)),
+            style('Reference', '<w:sz w:val="20"/>', '<w:keepLines/><w:numPr><w:numId w:val="2"/></w:numPr>' + gaps(0, 60, 252)),
             style('Coordinates', SANS + '<w:sz w:val="13"/>', '<w:tabs><w:tab w:val="decimal" w:pos="720"/><w:tab w:val="decimal" w:pos="1560"/><w:tab w:val="decimal" w:pos="2400"/></w:tabs>' + gaps(0, 140)))))}
     out = io.BytesIO()
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
@@ -5419,7 +5426,7 @@ function accept(got){shown=got;spec=got.spec;store(good=JSON.stringify(spec));$(
 function fit(){const w=stage.clientWidth;stage.style.setProperty('--scale',w>720?Math.min(1.35,Math.max(.7,(w-56)/794)).toFixed(3):1)}
 fit();new ResizeObserver(fit).observe(stage);
 // always the same frame: Safari forgets what can be undone when one comes, goes or loads. It is written at once, so nothing is seen in between
-const frame=h('iframe.off',{title:'The paper'});stage.append(frame);
+const frame=h('iframe.off',{title:'The paper',name:'paper'+Math.random()});stage.append(frame); // Safari gives a frame of the same name its old address back, after the paper is in it
 function preview(){const w=frame.contentWindow,d=w.document,y=frame.className?0:w.scrollY;d.open();d.write(shown.page);d.close();w.scrollTo(0,y);frame.className='';
 w.addEventListener('click',e=>{const a=e.target.closest('a[href^="#"]');if(a){e.preventDefault();d.getElementById(a.hash.slice(1)).scrollIntoView()}}); // it has no address of its own to go to
 w.addEventListener('keydown',paperkey);w.addEventListener('dragover',above);w.addEventListener('dragleave',e=>{if(!e.relatedTarget)over(false)});w.addEventListener('drop',e=>{if(!files(e))return;e.preventDefault();dispatchEvent(new DragEvent('drop',{dataTransfer:e.dataTransfer}))})}
@@ -5473,15 +5480,16 @@ addEventListener('pointermove',move);addEventListener('pointerup',end);addEventL
 
 // ---- taking it home
 async function drawings(){const out=[];for(const s of frame.contentDocument.querySelectorAll('figure svg'))out.push(await toPng(new XMLSerializer().serializeToString(s),600));return out}
-function print(){shown.pdf=false;frame.contentWindow.print()}
+// browsers put an address on the pages, that of the window or that of the paper: for that time it goes without the secret
+function printout(){const w=frame.contentWindow,at=location.href,go=(x,to)=>{try{x.history.replaceState(null,'',to)}catch(e){}};go(w,'/');go(window,'/');try{w.print()}finally{go(window,at)}}
 async function paperkey(e){if(e.keyCode!==80||!(/Mac/.test(navigator.platform)?e.metaKey:e.ctrlKey)||e.shiftKey||e.altKey||!shown)return; // Ctrl+P is for the paper, not for this window
-e.preventDefault();await flush();if(edits===made)frame.contentWindow.print()}
+e.preventDefault();await flush();if(edits===made)printout()}
 addEventListener('keydown',paperkey);
 async function take(kind){const b=$(kind),label=b.textContent;wrong();b.disabled=true;b.style.width=b.offsetWidth+'px';b.textContent='…';
 try{await flush();if(edits!==made)return;
-if(kind==='pdf'&&!shown.pdf)return print();
+if(kind==='pdf'&&!shown.pdf)return printout();
 const blob=await api('export',{kind,n:shown.n,spec,png:kind==='pdf'?[]:await drawings()},1),a=h('a',{href:URL.createObjectURL(blob),download:shown.name+(kind==='zip'?'_paper.zip':'.'+kind)});a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000)}
-catch(e){if(e.print)print();else wrong(e.message)}finally{b.disabled=false;b.textContent=label;b.style.width=''}}
+catch(e){if(e.print){shown.pdf=false;printout()}else wrong(e.message)}finally{b.disabled=false;b.textContent=label;b.style.width=''}}
 for(const k of ['pdf','docx','zip'])$(k).onclick=()=>take(k);
 $('again').onclick=async()=>{await flush();const at=shown&&shown.place;first();go(at||F.start.path||'')};
 if(F.example){$('example').hidden=false;$('example').onclick=()=>start({spec:{folder:F.example}})}

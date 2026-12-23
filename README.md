@@ -16,7 +16,7 @@ Download [`qm2paper.py`](qm2paper.py) and run it with `python3 qm2paper.py` (`py
 pip install git+https://github.com/strawberryHunter/qm2paper
 ```
 
-The PDF and the PNG figures are drawn by Chrome, Edge or Chromium. Without one of them everything else is still written, and `paper.html` can be printed to a PDF from any browser.
+The PDF and the PNG figures are drawn by Chrome, Edge or Chromium. Without one of them everything else is still written, and `paper.html` can be printed to a PDF from any browser (Safari prints one column instead of two).
 
 ## Use
 

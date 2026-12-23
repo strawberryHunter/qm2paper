@@ -10,6 +10,7 @@ import base64
 import io
 import json
 import os
+import pathlib
 import re
 import shlex
 import signal
@@ -252,6 +253,27 @@ class Clicks:
         page.evaluate(drop, ['third.txt', 'nothing', '#stage iframe'])
         self.becomes(lambda: page.inner_text('#wrong').startswith('None of these files is an output'), True)
         self.assertEqual((self.names(), self.paper().evaluate('scrollY')), (['second'], 300))
+        self.assertFalse(page.evaluate('document.body.classList.contains("over")'))
+
+    def test_a_dropped_folder(self):
+        """A real one, with folders in it, as it comes from the desktop."""
+        folder = self.reaction()
+        page = self.start(cwd=self.at('P'))
+        page.wait_for_selector('.foot button')
+        try:
+            hand = page.context.new_cdp_session(page)
+        except Exception:
+            self.skipTest('only Chrome and Edge take a folder from a test')
+
+        def drop(path, x, y):
+            for kind in ('dragEnter', 'dragOver', 'drop'):
+                hand.send('Input.dispatchDragEvent', {'type': kind, 'x': x, 'y': y, 'data': {'items': [], 'files': [path], 'dragOperationsMask': 1}})
+        drop(folder, 700, 450)
+        self.opened()
+        for k in range(130):                                    # a browser hands out a hundred files at a time
+            gau(self.at('many', 'part%d' % (k // 120), 'c%03d.log' % k), -100 - k * 1e-3, '# opt b3lyp/6-31g(d)', atoms=chain(40 + k))
+        drop(self.at('many'), 900, 500)                         # onto the paper
+        self.becomes(lambda: len(self.names()) + self.text().count('same structure as'), 130)
         self.assertFalse(page.evaluate('document.body.classList.contains("over")'))
 
     def test_dragged_words(self):
@@ -848,6 +870,23 @@ class Clicks:
             for (const x of e.querySelectorAll('p, figure, .tab')) for (const q of x.getClientRects()) { const k = +(q.left > (r.left + r.right) / 2 - 6); out[k] = Math.max(out[k], q.bottom - r.top) } return out }''')
         self.assertGreater(min(ends) / max(ends), .75, ends)
 
+    def test_a_heading_stays_with_its_text(self):
+        """Safari and Firefox do not know "break-after: avoid", and left a heading alone at the end of a column."""
+        self.start('--gui', self.reaction())
+        self.opened()
+        alone = self.paper().evaluate('''() => { const box = document.querySelector('.cols'), out = [], left = x => { const r = document.createRange(); r.selectNodeContents(x); return r.getClientRects()[0].left };
+            for (let a = 1; a < 10; a++) for (let b = 1; b < 10; b++) { box.innerHTML = [a, b, 4].map(n => `<h2>Heading</h2><p>${'word '.repeat(13 * n)}</p>`).join('');
+                for (const h of box.querySelectorAll('h2')) if (Math.abs(left(h) - left(h.nextElementSibling)) > 60) out.push([a, b]) } return out }''')
+        self.assertEqual(alone, [])
+
+    def test_a_reference_stays_in_one_column(self):
+        self.start('--gui', self.reaction())
+        self.opened()
+        torn = self.paper().evaluate('''() => { const box = document.querySelector('.cols'), out = [];
+            for (let a = 1; a < 7; a++) { box.innerHTML = '<h2>References</h2><ol>' + `<li>${'word '.repeat(9)}</li>`.repeat(a) + `<li>${'word '.repeat(48)}</li>`.repeat(5) + '</ol>';
+                for (const x of box.querySelectorAll('li')) { const r = document.createRange(); r.selectNodeContents(x); const left = [...r.getClientRects()].map(q => q.left); if (Math.max(...left) - Math.min(...left) > 60) out.push(a) } } return out }''')
+        self.assertEqual(torn, [])
+
     def test_the_columns_of_the_coordinates_start_together(self):
         self.start().click('#example')
         self.becomes(lambda: 'TS' in self.names(), True)
@@ -1003,6 +1042,42 @@ class Clicks:
         page.click('#pdf')
         self.becomes(lambda: page.evaluate('window.printed'), 'Just typed')
 
+    def test_the_address_on_the_printed_pages(self):
+        """Browsers put it there, that of the window or that of the paper. For that time it goes without the secret."""
+        page = self.start('--gui', self.reaction(), QM2PAPER_BROWSER='')
+        self.opened()
+        full = page.evaluate('location.href')
+        self.assertIn('?t=', full)
+        plain = full[:full.index('?')]
+        page.evaluate("() => { window.printed = []; frame.contentWindow.print = () => printed.push(location.href, frame.contentWindow.location.href) }")
+        page.click('[data-key=authors]')
+        page.keyboard.press('ControlOrMeta+p')
+        self.becomes(lambda: page.evaluate('printed'), [plain] * 2)
+        page.fill('[data-key=title]', 'Changed')
+        page.click('#pdf')
+        self.becomes(lambda: page.evaluate('printed'), [plain] * 4)
+        self.assertEqual(page.evaluate('location.href'), full)
+        page.reload()                                           # and the window finds its way
+        self.says('Changed')
+
+    def test_away_and_back(self):
+        """Safari gives a frame back the address it had, which must not come over the paper."""
+        page = self.start('--gui', self.reaction())
+        self.opened()
+        page.evaluate('() => { frame.contentWindow.print = () => 0 }')
+        for title, printed in (('Changed', False), ('Printed', True), ('Again', True)):
+            with self.subTest(title):
+                page.fill('[data-key=title]', title)
+                self.says(title)
+                if printed:
+                    page.evaluate('printout()')
+                page.goto('about:blank')
+                page.go_back()
+                self.says(title)
+                page.wait_for_timeout(300)
+                self.says(title)
+                page.evaluate('() => { frame.contentWindow.print = () => 0 }')
+
     def test_the_print_key(self):
         """It prints the paper, not the window with a piece of the paper."""
         page = self.start('--gui', self.reaction())
@@ -1021,6 +1096,22 @@ class Clicks:
         page.emulate_media(media='print')                                       # from the menu of the browser
         self.assertEqual([x for x in ('header', '#side', '#stage') if page.is_visible(x)], [])
         self.assertIn('PDF', page.evaluate("getComputedStyle(document.body, '::before').content"))
+
+    def test_what_safari_prints(self):
+        """It prints no columns, and a line that is in some is cut through the middle at the end of a page."""
+        p = qp.run(os.path.join(os.path.dirname(qp.__file__), 'examples', 'diels-alder'), output=self.at('out'), formats=['html'])
+        page = self.browser.new_page(viewport={'width': 680, 'height': 1000})
+        self.addCleanup(page.close)
+        page.goto(pathlib.Path(p.outputs['html']).as_uri())
+        page.emulate_media(media='print')
+        self.assertEqual(set(page.evaluate("[...document.querySelectorAll('.cols, .xyz')].map(x => getComputedStyle(x).columnCount)")), {'auto'} if self.engine == 'webkit' else {'2', '3'})
+        if self.engine == 'webkit':                             # the structures stand side by side all the same
+            at = page.evaluate("[...document.querySelectorAll('.xyz pre')].map(x => x.getBoundingClientRect()).map(r => [Math.round(r.left), Math.round(r.top), Math.round(r.bottom)])")
+            self.assertEqual((len({x[0] for x in at[:3]}), len({x[1] for x in at[:3]}), at[3][0]), (3, 1, at[0][0]), at)
+            self.assertGreaterEqual(at[3][1], max(x[2] for x in at[:3]))
+            row = page.evaluate("""() => { const r = [...document.querySelectorAll('.si tr')].find(x => x.querySelector('small')), a = r.cells[1], t = a.getBoundingClientRect(), s = a.querySelector('small').getBoundingClientRect();
+                return [...r.cells].map(c => { const x = getComputedStyle(c, '::before'); return [x.display, parseFloat(x.height) >= s.bottom - t.top - 4] }) }""")
+            self.assertEqual(row, [['inline-block', True]] * len(row))      # a number and its source are one piece: Safari tears the rows of tables
 
     def test_where_the_browser_keeps_nothing(self):
         """Somebody may forbid pages to store anything. Then a reload starts again, and that is all."""

@@ -3041,6 +3041,13 @@ class Output(Reaction):
             self.assertTrue(target.startswith('http') or 'word/' + target in parts, target)
         self.assertEqual(sum(n.endswith('.svg') for n in parts), 2)
 
+    def test_a_reference_stays_on_one_page_in_word(self):
+        self.run_()
+        with zipfile.ZipFile(self.at('out', 'paper.docx')) as z:
+            styles = dict(re.findall(r'<w:style [^>]*w:styleId="(\w+)".*?<w:pPr>(.*?)</w:pPr>', z.read('word/styles.xml').decode()))
+        self.assertTrue(styles['Reference'].startswith('<w:keepLines/>'), styles['Reference'])
+        self.assertTrue(styles['Normal'].startswith('<w:widowControl/>'), styles['Normal'])     # and of a paragraph two lines at least
+
     @unittest.skipUnless(qp.browser(), 'needs Chrome, Chromium or Edge')
     def test_pdf_and_png(self):
         self.run_(formats=['pdf', 'png'])
