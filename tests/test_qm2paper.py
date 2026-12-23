@@ -1730,7 +1730,7 @@ class Energies(Folder):
                     gau(self.at(folder, name + '_sp.log'), -158.2 + E / 600, '# m062x/def2tzvp', chain(turn + 3), nbf=99)
         p = qp.load({'folder': self.dir, 'level': 'M06-2X/def2-TZVP'})
         self.assertEqual([(g.name, len(g.states)) for g in p.sets], [('one', 3)])
-        self.assertEqual({(os.path.relpath(l.file, self.dir), l.why) for l in p.left}, {('two/%s.log' % x, 'no energy at M06-2X/def2-TZVP') for x in ('R', 'TS', 'P')})
+        self.assertEqual({(l.file, l.why) for l in p.left}, {(self.at('two', x + '.log'), 'no energy at M06-2X/def2-TZVP') for x in ('R', 'TS', 'P')})
         with self.assertRaisesRegex(qp.InputError, 'No energies at "PBE0". Levels found: B3LYP/6-31G.d., M06-2X/def2-TZVP'):
             qp.load({'folder': self.dir, 'level': 'PBE0'})
 

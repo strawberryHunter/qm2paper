@@ -20,6 +20,9 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Chemistry",
 ]
 
+[project.urls]
+Homepage = "https://github.com/strawberryHunter/qm2paper"
+
 [project.scripts]
 qm2paper = "qm2paper:main"
 

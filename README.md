@@ -10,10 +10,10 @@ It reads **Gaussian** (98 to 16), **ORCA** (2.6 to 6.1), **NWChem** (6 and 7), *
 
 ## Install
 
-Download `qm2paper.py` and run it with `python3 qm2paper.py` (`py qm2paper.py` on Windows), or install the command:
+Download [`qm2paper.py`](qm2paper.py) and run it with `python3 qm2paper.py` (`py qm2paper.py` on Windows), or install the command:
 
 ```bash
-pip install .
+pip install git+https://github.com/strawberryHunter/qm2paper
 ```
 
 The PDF and the PNG figures are drawn by Chrome, Edge or Chromium. Without one of them everything else is still written, and `paper.html` can be printed to a PDF from any browser.
