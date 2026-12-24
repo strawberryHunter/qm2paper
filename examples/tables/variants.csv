@@ -1,0 +1,7 @@
+# Made-up numbers, to try out QM2Paper
+Variant,kcat (s-1),error,Km (mM),error
+Wild type,12.3,0.8,4.1,0.4
+Variant 1,18.9,1.2,4.6,0.5
+Variant 2,9.4,0.7,2.2,0.3
+Variant 3,1.7,0.2,8.8,0.8
+Variant 4,14.8,1.0,6.3,0.6

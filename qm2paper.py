@@ -3,12 +3,13 @@
 
   qm2paper                   open the browser interface
   qm2paper FOLDER            write the paper for FOLDER (PDF, Word, HTML, CSV, JSON)
+  qm2paper table.csv         the same for a table of numbers, such as a PMF along a CV
   qm2paper input.json        the same, with names, order and text taken from a JSON file
 
   >>> import qm2paper
   >>> qm2paper.run({"folder": "butane", "title": "Conformers of n-butane"})
 
-Reads Gaussian, ORCA, NWChem, Psi4, QUICK and xTB outputs.
+Reads Gaussian, ORCA, NWChem, Psi4, QUICK and xTB outputs, and tables as CSV or Excel files.
 Needs Python 3.8 or newer and nothing else.
 """
 import argparse
@@ -1633,11 +1634,12 @@ KNOWN_UNITS = set('Å ang angstrom angstroms bohr pm nm µm μm um mm cm m fs ps
 SOMETIMES = {'A': r'(?i)dist|length|rms|radius|coord|\bcv|\bxi\b|ξ|^[rd]\b', 'D': r'(?i)dipole|[µμ]', 'min': r'(?i)time|^t$', 'h': r'(?i)time|^t$', 'd': r'(?i)time|^t$'}       # units only after such names
 
 
-COMMON = set('absolute absorbance abundance acid activation activity additive angle area atom average barrier base binding bond calculated catalyst chain change charge collective compound computed concentration conformer '
-             'constant contact conversion coordinate count coverage current density depth deviation difference dihedral dipole distance dose efficiency electronic energy enthalpy entropy entry enzyme error experiment experimental fraction frame free frequency height '
-             'index intensity interaction inverse isomer length ligand mass loading maximum mean measured median method minimum model molecule moment mutant name number occupancy parameter percentage point population position potential '
+COUNTED = r'(?i)(res(idues?|id|i)?|frames?|steps?|cycles?|iterations?|index|number|no|entry|atoms?|windows?|images?)\b\W*(\w+)?$'          # these are whole numbers
+COMMON = set('absolute absorbance abundance acid activation activity additive angle apo area atom average barrier base binding bond bound calculated catalyst chain change charge closed collective compound computed concentration conformer '
+             'constant contact control conversion coordinate count coverage current density depth deviation difference dihedral dipole distance dose efficiency electronic energy enthalpy entropy entry enzyme error experiment experimental fraction frame free frequency height holo '
+             'index intensity interaction inverse isomer length ligand mass loading maximum mean measured median method minimum model molecule moment mutant name native number occupancy open parameter percentage point population position potential '
              'predicted pressure probability product property protein radius rate ratio reactant reaction relative replica residual residue response root run sample score selectivity signal simulation size solvation solvent species square state '
-             'step structure substrate strain stress surface system temperature thickness time torsion total transition uptake value variable variant velocity viability viscosity voltage volume water wavelength weight width window yield'.split())
+             'step structure substrate strain stress surface system temperature thickness time torsion total transition type unbound uptake value variable variant velocity viability viscosity voltage volume water wavelength weight width wild window yield'.split())
 
 
 def in_text(name):
@@ -1649,7 +1651,7 @@ def in_text(name):
 class Column:
     """One column of a table. values is None if it holds words."""
 
-    table, x, over, rows, free, bad = None, None, None, (), False, ()       # x, over (the second axis of a map) and rows: in a figure; free: values by name, which may be of all sizes; bad: rows with words among the numbers
+    table, x, over, rows, free, bad, spare = None, None, None, (), False, (), False         # x, over (the second axis of a map) and rows: in a figure; free: values by name, which may be of all sizes; bad: rows with words among the numbers; spare: only drawn if somebody asks for it
 
     def __init__(self, head, name, unit, cells, values=None, errors=None, decimals=0, at=0):
         self.head, self.name, self.unit, self.cells, self.values, self.errors, self.decimals, self.at = head, name, unit, cells, values, errors, max(0, decimals), at
@@ -1683,6 +1685,8 @@ class Column:
         sizes = [abs(v) for v in self.values if v]
         if not sizes:
             return min(self.decimals, 2)
+        if self.decimals and not self.unit and re.match(COUNTED, self.name) and all(v == int(v) for v in sizes):          # residue 40.0000
+            return 0
         top, energy = max(sizes), self.unit in UNITS or self.unit == 'hartree'
         n, span = self.decimals, max(v for v in self.values if v is not None) - min(v for v in self.values if v is not None) or top
         if n > 2:                                               # one number behind the difference between the values
@@ -1721,8 +1725,9 @@ class Column:
 class Sheet:
     """A table in a file, with the line that every row stands in."""
 
-    def __init__(self, path, title, columns, at, texts, notes=(), typed=False):
-        self.path, self.title, self.columns, self.at, self.texts, self.notes, self.typed = path, title, columns, at, texts, list(notes), typed          # typed: into the input
+    def __init__(self, path, title, columns, at, texts, notes=(), typed=False, quantity=''):
+        self.path, self.title, self.columns, self.at, self.texts, self.notes = path, title, columns, at, texts, list(notes)
+        self.typed, self.quantity = typed, quantity             # typed: into the input; quantity: what all columns but the first show
         for c in columns:
             c.table = self
 
@@ -1740,7 +1745,7 @@ class Sheet:
     def grid(self):
         """The first two columns if they are the axes of a map: there is a value for most pairs of them."""
         own = [e for _, e in self.errors]
-        some = [c for c in self.columns if c.values and not any(c is e for e in own) and not c.head.startswith('der_')]
+        some = [c for c in self.columns if c.values and not any(c is e for e in own) and not c.spare]
         return tuple(some[:2]) if len(some) > 2 and is_grid(*some[:2]) and not any(re.match(r'(?i)(window|run|repl|rep\b|chain|trial|seed|copy|sample|set|model|system|traj|state|variant|mutant|compound|ligand)', c.name) for c in some[:2]) else ()
 
     def called(self, column):
@@ -1814,7 +1819,7 @@ def name_and_unit(text):
 def name_of(text):
     """The heading of a column the way it is printed."""
     text = 'Free energy' if text.strip() == 'file.free' else re.sub(r'^(dd?|(?i:delta){1,2})[ _]?(?=[GHES]($|[\W_]))', lambda m: 'Δ' * len(re.findall('(?i)delta|d', m[1])), text.strip())          # PLUMED
-    return text.replace('_', ' ') if re.match(r'[^\W\d_]{3,}_', text) else text
+    return text.replace('_', ' ').strip() if re.match(r'[^\W\d_]{3,}_', text) else text
 
 
 def sound(x):
@@ -2036,12 +2041,13 @@ def table_in(path, lines):
     wide = max(i for *_, c in data for i, x in enumerate(c, 1) if x)
     said = {m[1]: grace(m[2]) for m in (re.match(r'\s*@\s*(title|[xy]axis\s+label|s\d+\s+legend)\s+"(.*)"', x) for _, x in aside) if m}
     said = {' '.join(k.split()): v for k, v in said.items()}
+    quantity, own = '', []                                      # own: names that need no reading
     if not heads and 'xaxis label' in said:
-        name, unit = name_and_unit(said.get('yaxis label', ''))
-        head = [said['xaxis label']] + [said.get('s%d legend' % i, name) for i in range(wide - 1)]
-        second = [''] + [unit] * (wide - 1)
+        quantity, own, units = of_grace(said, wide - 1)
+        head, own, second = [said['xaxis label']] + own, [''] + own, [''] + units
     elif not heads:
         head = heading_aside([x for n, x in aside if n < data[0][0]], d, wide)
+    wham, plain_ = 'Free' in head and ('Prob' in head or 'Pro' in head), [re.sub(r'_0\d{4}$', '', x) for x in head]
     title = next((c[0] for *_, c in rows[:heads[0] if heads else k] if c[0] and not any(c[1:]) and len(c[0]) < 200), said.get('title', ''))
     cells = [[c[i] if i < len(c) else '' for *_, c in data] for i in range(wide)]
     columns, notes = [], ['%s holds another table from line %d on, which was not read.' % (called, rest)] if rest else []
@@ -2049,7 +2055,11 @@ def table_in(path, lines):
         if all(x.lower() in NOTHING for x in column):
             continue
         called_ = head[i] if i < len(head) else ''
-        name, unit = name_and_unit(called_)
+        name, unit = (own[i], '') if i < len(own) and own[i] else name_and_unit(called_)
+        if wham:
+            name = {'Coor': 'Coordinate', 'Free': 'Free energy', 'Prob': 'Probability', 'Pro': 'Probability'}.get(called_, name)
+        elif called_ and plain_[i] != called_ and plain_.count(plain_[i]) == 1:          # cpptraj: RMSD_00001
+            name = name_of(plain_[i])
         if i < len(second) and second[i] and not unit:
             unit = tidy_unit(second[i])
         values, errors, shared = in_column(column, comma, i == 0)
@@ -2060,10 +2070,24 @@ def table_in(path, lines):
         typed = [re.match(r'[^\d%s]*[\d%s]*[%s](\d*)(?:[eEdD]([-+]?\d+))?' % ((',', '.', ',') if comma else ('.', ',', '.')), x) for x in column[:1000]] if values else []
         columns.append(Column(called_, name or 'Column %d' % (i + 1), unit or shared, column, values, errors, max([len(m[1]) - int(m[2] or 0) for m in typed if m] or [0]), i + 1))
         columns[-1].bad = [k for k, x in enumerate(column) if values and values[k] is None and x.lower() not in NOTHING]
+        columns[-1].spare = called_.startswith('der_') or wham and called_[:3] == 'Pro'
     x = columns[0]
     if len(columns) > 2 and x.values and x.head.lower() in ('', 'unnamed: 0') and x.values in ([float(n) for n in range(a, len(data) + a)] for a in (0, 1)):
         columns = columns[1:]                                   # the numbers of the rows, as pandas writes them
-    return Sheet(path, title, columns, [n for n, *_ in data], [x for _, x, _ in data], notes)
+    return Sheet(path, title, columns, [n for n, *_ in data], [x for _, x, _ in data], notes, quantity=quantity)
+
+
+def of_grace(said, n):
+    """(what all curves show, their names, their units) from the labels of a GROMACS plot with n of them."""
+    label, names_ = said.get('yaxis label', ''), [said.get('s%d legend' % i, '') for i in range(n)]
+    units = re.findall(r'\(([^()]+)\)', label) if re.fullmatch(r'\([^()]+\)(,\s*\([^()]+\))*', label.strip()) else []
+    if len(units) not in (0, 1, n):                             # every unit is there once
+        kinds = (('K', r'temp|t-'), ('bar', r'pres'), ('kg/m^3', r'dens'), ('nm^3', r'vol'), ('nm/ps', r'box-vel'), ('nm', r'box'), ('bar nm', r'#?surf'), ('kJ/mol', ''))
+        units = [next((u for u, words in kinds if u in units and re.match('(?i)' + words, x)), '') for x in names_]
+    name, unit = ('', '') if units else name_and_unit(label)
+    if n == 1:
+        names_ = [name or names_[0] or said.get('title', '')]
+    return name if n > 1 else '', [x or name for x in names_], (units * n)[:n] or [unit] * n
 
 
 def grace(text):
@@ -2174,7 +2198,7 @@ class Plot:
 
     def words(self):
         """'PMF against CV', 'kcat and Km by Variant'"""
-        what = join([self.ys[0].name] + [y.word for y in self.ys[1:]]) if len(self.ys) < 4 and all(y.head for y in self.ys) else 'Values' if self.sheets[0].typed else stem_of(self.sheets[0].path)
+        what = self.axis if self.axis and len(self.ys) > 1 else join([self.ys[0].name] + [y.word for y in self.ys[1:]]) if len(self.ys) < 4 and all(y.head for y in self.ys) else 'Values' if self.sheets[0].typed else stem_of(self.sheets[0].path)
         axes = join([c.word for c in (self.x, self.over) if c])
         return '%s %s %s' % (what, 'against' if self.kind in ('line', 'points') else 'over' if self.over else 'by', axes) if self.x.head else what
 
@@ -2326,7 +2350,7 @@ def plot_of(t, d):
     if d.get('y'):
         ys = [column(*y) for y in d['y']]
     else:
-        ys = [c for c in numbers_ if c.values is not x.values and not (over and c.values is over.values) and not any(c is o for o in owned) and not c.head.startswith('der_') and not (named and counts and c is cols[0])]
+        ys = [c for c in numbers_ if c.values is not x.values and not (over and c.values is over.values) and not any(c is o for o in owned) and not c.spare and not (named and counts and c is cols[0])]
     for y, (_, e) in zip(ys, d.get('error', ())):
         if e:
             errors[id(y.values)] = column('', e).values
@@ -2348,7 +2372,7 @@ def plot_of(t, d):
     for i, y in enumerate(ys):
         ys[i] = y = copy.copy(y)
         y.errors, y.x, y.over, y.free = errors.get(id(y.values), y.errors), x, over, kind in ('bars', 'none')
-    out = Plot(kind, x, ys, d.get('name', ''), d.get('axis', ''), over)
+    out = Plot(kind, x, ys, d.get('name', ''), d.get('axis', '') or t.quantity * (len(ys) > 1 and x is cols[0]), over)
     out.remarks, out.own_axis = remarks(d), d.get('axis', '')
     return out
 
@@ -2394,7 +2418,7 @@ def one_figure(plots, names_, d):
     if not maps and any(t.kind not in ('line', 'points') for t in plots):
         raise InputError('Several files can only share a figure if their columns are numbers against numbers. Give each file a table of its own.')
     ys = [copy.copy(y) for t in plots for y in t.ys]
-    title = shared_words(ys) if len({y.name for y in ys}) > 1 else ys[0].name
+    title = plots[0].axis if plots[0].axis and len({t.axis for t in plots}) == 1 else shared_words(ys) if len({y.name for y in ys}) > 1 else ys[0].name
     for y, name in zip(ys, [name if len(t.ys) == 1 else '%s, %s' % (name, y.name) for t, name in zip(plots, names_) for y in t.ys]):
         y.name = name
     x, over = plots[0].x, plots[0].over
@@ -5588,9 +5612,15 @@ def one_unit(ys):
     return ys[0].unit if len({y.unit for y in ys}) == 1 else ''
 
 
+def of_what(t, ys):
+    """'PMF for WT and H7R' if the curves have a quantity in common, else 'WT and H7R'"""
+    return (in_text(t.axis) + ' for ' if t.axis and len(t.ys) > 1 else '') + listed([y.word for y in ys])
+
+
 def summary(t, mark):
     """(caption, head, rows, note) of the table that sums the curves up, or None."""
     unit = one_unit(t.ys)
+    head = t.ys[0].title if len(t.ys) == 1 else t.axis + (' (%s)' % unit if unit else '') if t.axis else unit
     name = lambda y: y.name if unit or not y.unit else y.title
     if t.over:
         rows, some = [], [y for y in t.ys if y.basins]
@@ -5599,8 +5629,8 @@ def summary(t, mark):
             for n, (k, way, to) in enumerate(y.basins):
                 kinds = [(names_[k], 'Minimum', k)] + [('', 'Pass from %s to %s' % (names_[k], names_.get(to, '')), way)] * (way is not None)
                 rows += [[name(y) if not n + m else ''] * (len(some) > 1) + [a, b] + [mark(c.num(r), c.text(r)) for c in (y.x, y.over)] + [y.full(r, mark)] for m, (a, b, r) in enumerate(kinds)]
-        return ('Minima of %s%s.' % (listed([y.word for y in some]), ' and the lowest passes between them' if any(len(y.basins) > 1 for y in some) else ''),
-                [''] * (len(some) > 1) + ['', '', t.x.title, t.over.title, unit or 'Value' if len(some) > 1 else some[0].title], rows, '') if rows else None
+        return ('Minima of %s%s.' % (of_what(t, some), ',' * (len(some) > 1) + ' and the lowest passes between them' if any(len(y.basins) > 1 for y in some) else ''),
+                [''] * (len(some) > 1) + ['', '', t.x.title, t.over.title, head or 'Value'], rows, '') if rows else None
     if t.turns:
         many = len(t.ys) > 1
         rows = []
@@ -5611,14 +5641,14 @@ def summary(t, mark):
             return None
         noisy = [y for y in t.ys if sum((a - b) * (b - c) < 0 for a, b, c in zip(*[[y.values[k] for k in y.rows][i:] for i in range(3)])) > sum(x.word in ('Maximum', 'Minimum') for x in turning_points(y))]
         note = 'Rises and falls of less than %s are not listed.' % with_unit(noisy[0], noisy[0].show(least_turn(noisy[0]))) if noisy else ''
-        return 'Maxima and minima of %s.' % listed([y.word for y in t.ys]), [''] * many + ['', t.x.title, unit or 'Value' if many else t.ys[0].title], rows, note
+        return 'Maxima and minima of %s.' % of_what(t, t.ys), [''] * many + ['', t.x.title, head or 'Value'], rows, note
     if t.kind == 'line' and t.timed:
         rows = [[name(y)] + [mark(v, y.show(v)) for v in spread(y)] for y in t.ys if y.rows]
-        return 'Mean, standard deviation and range of %s.' % listed([y.word for y in t.ys]), [unit, 'Mean', 'Standard deviation', 'Lowest', 'Highest'], rows, ''
+        return 'Mean, standard deviation and range of %s.' % of_what(t, t.ys), [head if t.axis and len(t.ys) > 1 else unit, 'Mean', 'Standard deviation', 'Lowest', 'Highest'], rows, ''
     if t.kind == 'line':
         ends = [(y, [f(y.rows, key=lambda k: y.values[k]) for f in (min, max)]) for y in t.ys if y.rows]
         rows = [[name(y)] + [x for k in pair for x in (mark(y.num(k), y.text(k)), mark(y.x.num(k), y.x.text(k)))] for y, pair in ends]
-        return 'Lowest and highest values of %s.' % listed([y.word for y in t.ys]), [unit, 'Lowest', 'at ' + t.x.title, 'Highest', 'at ' + t.x.title], rows, ''
+        return 'Lowest and highest values of %s.' % of_what(t, t.ys), [head if t.axis and len(t.ys) > 1 else unit, 'Lowest', 'at ' + t.x.title, 'Highest', 'at ' + t.x.title], rows, ''
     if t.kind == 'points' and len(t.ys) > 1:
         rows = []
         for y in t.ys:
@@ -5662,14 +5692,14 @@ def plot_results(d, t, many):
     small_ = n <= LONG
     if t.over:
         ends = lambda c: '%s to %s' % (c.show(min(c.values[k] for y in t.ys for k in y.rows)), with_unit(c, c.show(max(c.values[k] for y in t.ys for k in y.rows))))
-        least, several = min(len(y.rows) for y in t.ys), len(t.parts) > 1 and t.axis
+        least, several = min(len(y.rows) for y in t.ys), len(t.ys) > 1 and t.axis
         text = 'Figure %d shows %s over %s and %s for %s, from %s.' % (
             fig, in_text(t.axis) if several else names, t.x.word, t.over.word,
             '%s, %s values each' % (names, number(n) if least == n else '%s to %s' % (number(least), number(n))) if several else number(n) + ' values',
             ends(t.x) + ' on both axes' if ends(t.x) == ends(t.over) else ends(t.x) + ' and from ' + ends(t.over))
     elif t.kind in ('line', 'points'):
         x, least = [y.x.values[k] for y in t.ys for k in y.rows], min(len(y.rows) for y in t.ys)
-        text = 'Figure %d shows %s against %s for %s' % ((fig, names, t.x.word, number(n) + ' values') if len(t.parts) == 1 or not t.axis else (
+        text = 'Figure %d shows %s against %s for %s' % ((fig, names, t.x.word, number(n) + ' values') if len(t.ys) == 1 or not t.axis else (
             fig, in_text(t.axis), t.x.word, '%s, %s values each' % (names, number(n) if least == n else '%s to %s' % (number(least), number(n)))))
         text += (' from %s to %s' % (t.x.show(min(x)), with_unit(t.x, t.x.show(max(x)))) if t.kind == 'line' else '') + '.'
     elif f:
@@ -5801,7 +5831,9 @@ def place_of(src, p):
 
 def auto_title(p):
     if not p.sets:
-        return p.tables[0].name if len(p.tables) == 1 else listed([t.name for t in p.tables], 3)
+        names, more = [t.name for t in p.tables], len(p.tables) - 2
+        names = names if more < 2 else names[:2] + [number(more) + ' more']
+        return join(names) if len(names) == 1 or not any(' and ' in x for x in names) else '; '.join(names if more < 2 else names[:2] + ['and ' + names[2]])
     g = p.sets[0]
     if len(p.sets) > 1:
         return 'Calculated energies: %s' % join([x.name for x in p.sets][:4])
@@ -6007,6 +6039,11 @@ def rich(s):
     return ITALIC.sub(r'<i>\1</i>', BOLD.sub(r'<b>\1</b>', s))
 
 
+def whole_units(s):
+    """No line ends within 'kcal/mol'."""
+    return re.sub(r'<nobr>([^<]+)</nobr>/<wbr><nobr>([^<]+)</nobr>', lambda m: '<nobr>%s/%s</nobr>' % m.groups() if is_unit('/'.join(m.groups()).rstrip('.,;:)')) else m.group(), s) if '/<wbr>' in s else s
+
+
 def prose(s):
     """The same for sentences. A number stays in one line with its unit and with its name: CV1 = 2.25 Å."""
     unit, out = lambda w: w in SOMETIMES or is_unit(w), []
@@ -6015,7 +6052,7 @@ def prose(s):
     for a, b, w in zip([''] + bare_, bare_, all_):
         joint = {a, b} & {'=', '±', '×'} or re.fullmatch(r'\(?[−+-]?\d[\d.,]*', a) and unit(b.rstrip('.,;:)')) or a in ('Figure', 'Figures', 'Table', 'Tables') and re.match(r'S?\d', b)
         out += ['\xa0' if joint else ' ', w]
-    s = re.sub(r'<nobr>([^<]+)</nobr>/<wbr><nobr>([^<]+)</nobr>', lambda m: '<nobr>%s/%s</nobr>' % m.groups() if is_unit('/'.join(m.groups()).rstrip('.,;:)')) else m.group(), rich(''.join(out[1:])))
+    s = whole_units(rich(''.join(out[1:])))
     return re.sub(r'(?<![^\s>])[^\s<>()]*\([^\s<>()]{1,12}[–-][^\s<>()]{1,12}\)', r'<nobr>\g<0></nobr>', s)          # d(C–H)
 
 
@@ -6042,7 +6079,7 @@ def table_html(b):
     out = ['<div class="tab%s%s"><p class="cap"><b>Table %s.</b> %s</p><table><thead><tr>' % (' wide' * wide, ' long' * (len(rows) > LONG), number, prose(caption))]
     out += ['<th%s>%s</th>' % (left[k], rich(h)) for k, h in enumerate(head)] + ['</tr></thead><tbody>']
     for r in rows:
-        out.append('<tr>%s</tr>' % ''.join('<td%s>%s</td>' % (left[k], rich(c)) for k, c in enumerate(r)))
+        out.append('<tr>%s</tr>' % ''.join('<td%s>%s</td>' % (left[k], whole_units(rich(c))) for k, c in enumerate(r)))
     return ''.join(out) + '</tbody></table>%s</div>' % ('<p class="note">%s</p>' % prose(note) if note else '')
 
 
@@ -6056,17 +6093,17 @@ def render_html(d):
                 out[top] = out[top].replace('<div class="cols">', '<div class="cols one">')
             out.append('</div>')
         if k == 'title':
-            out.append('<h1>%s</h1>' % rich(b[1]))
+            out.append('<h1>%s</h1>' % prose(b[1]))
         elif k in ('authors', 'affiliation'):
             out.append('<p class="%s">%s</p>' % (k, rich(b[1])))
         elif k == 'abstract':
             out.append('<div class="abstract"><b>Abstract</b>%s</div><div class="cols">' % prose(b[1]))
             columns, top, words = True, len(out) - 1, 0
         elif k == 'si':
-            out.append('</div><section class="si"><h1>%s</h1>' % rich(b[1]))
+            out.append('</div><section class="si"><h1>%s</h1>' % prose(b[1]))
             columns = False
         elif k in ('h1', 'h2'):
-            out.append('<h%d>%s</h%d>' % (int(k[1]) + 1, rich(b[1]), int(k[1]) + 1))
+            out.append('<h%d>%s</h%d>' % (int(k[1]) + 1, prose(b[1]), int(k[1]) + 1))
         elif k == 'p':
             out.append('<p>%s</p>' % prose(b[1]))
         elif k == 'li':
@@ -6346,16 +6383,21 @@ def numbers(p):
         return row(namedtuple('T', 'name')(t.name), namedtuple('S', 'label')(label), name, x, unit)
 
     for t in p.tables:
-        lead = lambda y: y.name + ', ' if len(t.ys) > 1 else ''
+        lead, what = lambda y: y.name + ', ' if len(t.ys) > 1 else '', lambda y: t.axis if t.axis and len(t.ys) > 1 else y.name
+        for y in t.ys if t.over else ():
+            names_ = dict(zip((k for k, *_ in y.basins), 'ABCDE'))
+            spots = [x for k, way, to in y.basins for x in [('minimum ' + names_[k], k)] + ([] if way is None else [('pass from %s to %s' % (names_[k], names_[to]), way)])]
+            for name, k in spots or [(name, best(y.rows, key=lambda k: y.values[k])) for name, best in (('highest', max), ('lowest', min))]:
+                yield cell(t, '%s%s at %s' % (lead(y), name, at_x(y, k)), what(y), y.num(k), y.unit)
         for y in t.ys if t.kind in ('bars', 'none') else ():
             for k in y.rows:
                 yield cell(t, y.x.cells[k], y.name, y.num(k), y.unit)
         for y, turns in zip(t.ys, t.turns):
             for x in turns:
-                yield cell(t, '%s%s at %s' % (lead(y), x.word.lower(), at_x(y, x.row)), y.name if len(t.parts) == 1 else t.axis, y.num(x.row), y.unit)
+                yield cell(t, '%s%s at %s' % (lead(y), x.word.lower(), at_x(y, x.row)), what(y), y.num(x.row), y.unit)
         for y in t.ys if t.kind == 'line' and not t.turns else ():
             for name, x in zip(('mean', 'standard deviation', 'lowest', 'highest'), spread(y) if y.rows else ()):
-                yield cell(t, lead(y) + name, y.name if len(t.parts) == 1 else t.axis, x, y.unit)
+                yield cell(t, lead(y) + name, what(y), x, y.unit)
         for y in t.ys if t.kind == 'points' else ():
             r, mean, _ = agreement(y) if y.rows else (None, None, 0)
             for name, x, unit in (('correlation coefficient', r, ''), ('mean absolute difference', mean, y.unit)):
@@ -7453,9 +7495,9 @@ def say(text):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog='qm2paper', description='Turns a folder of quantum chemistry outputs into a paper.',
+    ap = argparse.ArgumentParser(prog='qm2paper', description='Turns a folder of quantum chemistry outputs, or tables of numbers, into a paper.',
                                  epilog='Without arguments the browser interface opens.')
-    ap.add_argument('source', nargs='*', help='a folder, a JSON file, output files, or - for JSON from a pipe')
+    ap.add_argument('source', nargs='*', help='a folder, a JSON file, output files, tables (CSV or Excel), or - for JSON from a pipe')
     ap.add_argument('-o', '--output', metavar='FOLDER', help='where to write (default: NAME_paper in the current folder)')
     ap.add_argument('--formats', metavar='LIST', help='some of ' + ','.join(FORMATS) + ' (default: all)')
     ap.add_argument('--title')
@@ -7468,8 +7510,8 @@ def main(argv=None):
     ap.add_argument('--reference', metavar='STATE', help='state that is set to zero')
     ap.add_argument('--exclude', action='append', metavar='PATTERN', help='files to leave out; may be given more than once')
     ap.add_argument('--quasi-harmonic', action='store_true', default=None, help='quasi-harmonic entropies after Grimme')
-    ap.add_argument('--plot', help='what a table becomes: line, points, bars (a row for every name) or none (the table alone)')
-    ap.add_argument('-x', metavar='COLUMN', help='heading or number of the column on the horizontal axis')
+    ap.add_argument('--plot', help='what a table becomes: line, points, map (a value over two coordinates), bars (a row for every name) or none (the table alone)')
+    ap.add_argument('-x', action='append', metavar='COLUMN', help='heading or number of the column on the horizontal axis; twice for a map')
     ap.add_argument('-y', action='append', metavar='COLUMN', help='column to draw against it; may be given more than once')
     ap.add_argument('--gui', action='store_true', help='open the browser interface with this input')
     ap.add_argument('--port', type=int, default=0, help='port of the browser interface')
