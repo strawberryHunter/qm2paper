@@ -1629,9 +1629,10 @@ END = re.compile(r'(?i)(\.(csv|tsv|xvg|xls[xm]|dat|txt|out|gz))+$')
 NO_TABLE = re.compile(r'(?i)\.(xyz|pdb|gro|cif|inp|com|gjf|mol2?|sdf|cube?|f?chk|gbw|hess|molden|wfn|py|sh|json|ya?ml|html?|docx?|pdf|png|jpe?g|svg|zip|tar)(\.gz)?$')
 MOST, MOST_FILES = 12, 60                                       # figures, and tables that are read, if a whole folder was given
 NOTHING = set('- – — . .. ... … ? na n/a #n/a n.a. nan nd n.d. none null #div/0! #value! #ref! #num!'.split()) | {''}
-KNOWN_UNITS = set('Å ang angstrom angstroms bohr pm nm µm μm um mm cm m fs ps ns µs μs us ms s sec K °C ° deg degree degrees rad cal kcal J kJ eV meV keV hartree hartrees Eh Ha Ry au '
+KNOWN_UNITS = set('Å ang angstrom angstroms Ang Angstrom Angstroms bohr pm nm µm μm um mm cm m fs ps ns µs μs us ms s sec K °C ° deg degree degrees rad cal kcal J kJ eV meV keV hartree hartrees Eh Ha Ry au '
                   'mol mmol M mM µM μM uM nM pM % g mg µg μg kg Da kDa amu bar atm Pa kPa MPa GPa V mV Hz kHz MHz GHz THz L mL µL μL uL ppm kT kBT RT Debye step steps frame frames'.split())
-SOMETIMES = {'A': r'(?i)dist|length|rms|radius|coord|\bcv|\bxi\b|ξ|^[rd]\b', 'D': r'(?i)dipole|[µμ]', 'min': r'(?i)time|^t$', 'h': r'(?i)time|^t$', 'd': r'(?i)time|^t$'}       # units only after such names
+PAIR = r"<?[A-Z][a-z]?\d*'?\s?[-–]\s?[A-Z][a-z]?\d*'?>?"                 # two atoms
+SOMETIMES = {'A': r'(?i)dist|length|rms|radius|coord|bond|separation|extension|displace|height|depth|thick|position|\brg\b|\brc\b|\bcv|\bxi\b|ξ|^[rd]\b|^[xyzs]$|^(?-i:%s)$' % PAIR, 'e': r'(?i)charge|^q\b', 'D': r'(?i)dipole|[µμ]', 'min': r'(?i)time|^t$', 'h': r'(?i)time|^t$', 'd': r'(?i)time|^t$'}       # units only after such names
 
 
 COUNTED = r'(?i)(res(idues?|id|i)?|frames?|steps?|cycles?|iterations?|index|number|no|entry|atoms?|windows?|images?)\b\W*(\w+)?$'          # these are whole numbers
@@ -1671,8 +1672,13 @@ class Column:
         return self.name + (' (%s)' % self.unit if self.unit else '')
 
     @property
+    def short(self):
+        """The name without what it stands for: 'xi' for 'xi = d1 - d2'."""
+        return re.split(r'\s=\s', self.name)[0].strip() or self.name
+
+    @property
     def word(self):
-        return in_text(self.name)
+        return in_text(self.short)
 
     @functools.cached_property
     def basins(self):
@@ -1725,11 +1731,24 @@ class Column:
 class Sheet:
     """A table in a file, with the line that every row stands in."""
 
-    def __init__(self, path, title, columns, at, texts, notes=(), typed=False, quantity=''):
+    def __init__(self, path, title, columns, at, texts, notes=(), typed=False, quantity='', topic=''):
         self.path, self.title, self.columns, self.at, self.texts, self.notes = path, title, columns, at, texts, list(notes)
-        self.typed, self.quantity = typed, quantity             # typed: into the input; quantity: what all columns but the first show
+        self.typed, self.quantity, self.topic = typed, quantity, topic          # typed: into the input; quantity: what all columns but the first show; topic: what the heading begins with
+        self.more, self.label, self.spare, self.behind = [], '', False, False   # the other tables in the file; what tells it from them; whether it waits until somebody asks; whether it is one of the others
         for c in columns:
             c.table = self
+
+    @property
+    def place(self):
+        """The file, with a line if this is not the first table in there."""
+        return self.path + ('#%d' % self.at[0] if self.behind else '')
+
+    def with_line(self, n):
+        """The table in the same file that a line belongs to."""
+        for t in sorted([self] + self.more, key=lambda t: t.at[0]) if n else [self]:
+            if n <= t.at[-1]:
+                return t
+        raise InputError('%s has no table at line %d.' % (os.path.basename(self.path), n))
 
     @functools.cached_property
     def errors(self):
@@ -1800,7 +1819,7 @@ def tidy_unit(text):
     text = text.strip()
     if unit_of(text):
         return unit_of(text)
-    text = re.sub(r'\b(A|ang|angstroms?)\b', 'Å', text)
+    text = re.sub(r'\b(A|[Aa]ng|[Aa]ngstroms?)\b', 'Å', text)
     text = re.sub(r'\b(deg|degrees?)\b', '°', text)
     text = re.sub(r'\b[uμ](?=(m|s|M|L|g)\b)', 'µ', text)
     return re.sub(r'(?<=[^\W\d_)])\s?\^?\{?([-−+]?\d+)\}?|(?<=\b10)\^\{?([-−+]?\d+)\}?', lambda m: ''.join(HIGH[c] for c in (m[1] or m[2]).replace('-', '−')), text)
@@ -1809,11 +1828,14 @@ def tidy_unit(text):
 def name_and_unit(text):
     """'ΔG (kcal/mol)', 'ΔG / kcal mol-1' and 'dG_kcal_mol' -> ('ΔG', 'kcal/mol')"""
     text = ' '.join(text.split())
-    for pattern in (r'(.*?\S)(\s*)[(\[{]([^()\[\]{}]+)[)\]}]', r'(.*?\S)(\s+)/\s+(.+)', r'(.*?\S)()[,;]\s+(.+)', r'(?i)(.*?[^\W_])([ _])(kcal[ _/]?mol|kj[ _/]?mol|kcal|kj|ev|mev|hartree|ns|ps|fs|nm|ang|angstrom)'):
+    for k, pattern in enumerate((r'(.*?\S)(\s*)[(\[{]([^()\[\]{}]+)[)\]}]', r'(.*?\S)(\s+)/\s+(.+)', r'(.*?\S)()[,;]\s+(.+)',          # with a sign, or just behind the name
+                                 r'(?i)(.*?(?:[^\W_]|[)\]>]))([ _])(kcal[ _/]?mol|kj[ _/]?mol|kcal|kj|ev|mev|hartree|ns|ps|fs|nm|ang|angstrom|deg|degrees?)', r'(.*[)\]>])(\s+)([^\s()\[\]<>]+)', '(%s)(\\s+)(A)' % PAIR)):
         m = re.fullmatch(pattern, text)
-        if m and is_unit(m[3].replace('_', '/'), m[1]) and (m[2] or len(m[3]) > 1 or m[3] in '%°Å'):          # not CCSD(T)
-            return name_of(m[1]), tidy_unit(m[3].replace('_', '/'))
-    return name_of(text), ''
+        if m and is_unit(m[3].replace('_', '/'), m[1]) and (m[2] or len(m[3]) > 1 or m[3] in '%°Å' or m[1][-1] == '_') and (k < 3 or not re.search(r'(^|\s)\d[\d.]*$', m[1])):          # not CCSD(T), nor the last 5 ps
+            return name_of(m[1].rstrip('_') or m[1]), tidy_unit(m[3].replace('_', '/'))
+    m = re.fullmatch(r'(.*\S)(\s+\([^()]*\))', text)          # a remark behind the unit
+    name, unit = name_and_unit(m[1]) if m else ('', '')
+    return (name + m[2] * (not re.search('[=,;]', m[2])), unit) if unit else (name_of(text), '')
 
 
 def name_of(text):
@@ -1993,28 +2015,193 @@ def read_table(path):
 
 
 def table_in(path, lines):
-    """The table in numbered lines of a file."""
-    called = os.path.basename(path)
+    """The table in numbered lines of a file. If there are several, the first with a curve or a map; the others are its more."""
     asked = re.fullmatch(r'\s*"?sep=(.)"?[;,]*\s*', lines[0][1]) if lines else None          # a line for Excel
-    lines, rest = lines[bool(asked):], 0
+    lines, rest, found, wrong = lines[bool(asked):], 0, [], None
     for i, (n, x) in enumerate(lines):
         if x.strip() == '&' and i:                              # GROMACS begins another table
             lines, rest = lines[:i], n if i + 1 < len(lines) else 0
             break
-    aside, kept = [], []
-    for x in lines:
-        (aside if re.match(r'\s*"?(#|@|//)', x[1]) else kept).append(x)
-    if not any(re.search(r'\d', x) for _, x in kept):           # the names of the rows begin like a comment: #1, #2
-        kept, aside = lines, []
+    parts = parts_of(lines, asked.group(1) if asked else '')
+    for k, (above, rows, shape, label) in enumerate(parts):
+        while rows:
+            try:
+                t, rows = one_table(path, above, rows, shape[0] if shape else '')
+            except InputError as e:
+                wrong = wrong or e
+                break
+            if t:
+                t.label, t.spare = label, len(parts) > 1 and (not shape[2] or k > 0 and len(t.at) < 2)          # a list next to curves
+                found.append(t)
+    if not found:
+        raise wrong or InputError('%s holds no table: there are no columns with numbers.' % os.path.basename(path))
+    if all(t.spare for t in found):
+        for t in found:
+            t.spare = False
+    first = next(t for t in found if not t.spare)
+    first.more = [t for t in found if t is not first]
+    for t in first.more:
+        t.behind = True
+    if rest:
+        first.notes.append('%s holds another table from line %d on, which was not read.' % (os.path.basename(path), rest))
+    return first
 
-    def width(d):
-        """The number of columns that most rows have, if some of them hold numbers."""
-        some = [c for _, _, c in cut(kept[:200], d)]
+
+COMMENT = re.compile(r'\s*"?(#|@|//)')
+
+
+def shape_of(lines, sign=''):
+    """(the sign between the columns, how many there are, whether the first holds numbers) of some lines, or None if they are no table."""
+    for d in sign or '\t;,| ':
+        some = [c for _, _, c in cut(lines[:200], d)]
         n, wide = max(((v, k) for k, v in Counter(map(len, some)).items() if k > 1), default=(0, 0))
         numbers_ = sum(any(in_cell(x)[0] is not None or in_cell(x, True)[0] is not None for x in c) for c in some if len(c) > 1)
-        return wide if n >= .5 * len(some) and numbers_ >= (.5 if d == ' ' else .2) * n else 0          # words of a text are cut at spaces too
+        prose = d == ' ' and sum(not {'/', '=', ':', '|'}.isdisjoint(c) for c in some) >= .5 * len(some)          # E = 1.0, or 2 / 98
+        if sign or n and n >= .5 * len(some) and numbers_ >= (.5 if d == ' ' else .2) * n and not prose:          # words of a text are cut at spaces too
+            return d, wide, any(in_cell(c[0])[0] is not None for c in some)
 
-    d = asked.group(1) if asked else next((x for x in '\t;,| ' if width(x)), '')
+
+LONE = re.compile(r'(?<![\w.(])[-+−]?(\d[\d.,]*|\.\d+)([eEdD][-+]?\d+)?(?![\w)])')          # one that stands alone, not that of C2 or (298 K)
+
+
+def heading_rows(rows):
+    """The rows above the numbers."""
+    return list(itertools.takewhile(lambda x: not LONE.search(x[1]), rows[:20]))
+
+
+def names_among(lines, sign=''):
+    """Which places in some lines hold the names of columns below the rows of another table: words in as many columns as the numbers after them."""
+    rows, out, tried = [i for i, x in enumerate(lines) if not COMMENT.match(x[1])], set(), 0
+    starts = re.compile(r'\s*"?[-+−]?\.?\d')                    # a number in the first column
+    for k in range(1, len(rows) - 1):
+        i, text = rows[k], lines[rows[k]][1]
+        after = next((j for j in rows[k + 1:k + 3] if LONE.search(lines[j][1])), None)
+        if LONE.search(text) or after is None or not starts.match(lines[after][1]) or not starts.match(lines[rows[k - 1]][1]):
+            continue
+        tried += 1
+        if tried > 400:                                         # these are no names
+            return set()
+        for d in sign or '\t;,| ':
+            here, there = [cut([lines[j]], d) for j in (i, after)]
+            if there and len(there[0][2]) > 1:
+                names = heading_aside([text], d, len(there[0][2])).names if d == ' ' else here[0][2] if here else []
+                if len(names) == len(there[0][2]) == len(set(names)) and all(names) and not any(x.lower() in NOTHING for x in names):
+                    out.add(i)
+                break
+    return out
+
+
+def blocks_of(rows):
+    """Numbered lines divided where some are missing between them."""
+    starts = [i for i in range(1, len(rows)) if rows[i][0] - rows[i - 1][0] > 1]
+    return [rows[i:j] for i, j in zip([0] + starts, starts + [None])]
+
+
+def lines_of_map(a, b):
+    """Whether two blocks of cells differ in a column that is the same all along each of them."""
+    return any(len(set(x)) == len(set(y)) == 1 and x[0] != y[0] for x, y in zip(zip(*a), zip(*b)))
+
+
+def parts_of(lines, sign=''):
+    """Numbered lines divided where a comment or the names of columns begin another table, which has other columns or the same ones once more: [[comments, rows, shape, label]]"""
+    runs, out, last, filled, named = [[[], []]], [], (), False, names_among(lines, sign)
+    for i, x in enumerate(lines):
+        note = bool(COMMENT.match(x[1]))
+        if filled and (note or i in named):
+            runs.append([[], []])
+            filled = False
+        runs[-1][not note].append(x)
+        filled = filled or not note and (bool(LONE.search(x[1])) or len(runs[-1][1]) > 4)
+    if not any(re.search(r'\d', x) for _, rows in runs for _, x in rows):          # the names of the rows begin like a comment: #1, #2
+        runs = [[[], lines]]
+    if len(runs) > 200:                                         # remarks between the rows
+        runs = [[[x for above, _ in runs for x in above], [x for _, rows in runs for x in rows]]]
+    for above, rows in runs:
+        shape, label = shape_of(rows, sign) if rows else None, ''
+        how = 'other' if not out else begins(out[-1], last, above, rows, shape) if shape and out[-1][2] else ''
+        if how == 'again':                                      # what is new in the comments says what is new, and what stood in its place said it before
+            before, fresh = out[-1], news(above, out[-1][0])
+            old = [x for x in before[0] if spoken(x[1]) and (heading_rows(before[1]) or x[1] != heading_aside([y for _, y in before[0]], *shape[:2]).line) and spoken(x[1]) not in {spoken(y) for _, y in above}]
+            if not before[3] and old:
+                before[3] = label_of(old[-len(fresh):])
+                before[0] = [x for x in before[0] if x not in old[-len(fresh):]]
+            above, rows, label = before[0] + [x for x in above if x not in fresh], (heading_rows(rows) or heading_rows(before[1])) + rows[len(heading_rows(rows)):], label_of(fresh)
+        if how in ('other', 'again'):
+            out.append([above, rows, shape, label])
+        else:
+            rows = rows[len(heading_rows(rows)) if how == 'on' else 0:]
+            out[-1] = [out[-1][0] + above, out[-1][1] + rows, out[-1][2] or shape, out[-1][3]]
+        last = rows
+    return [y for x in out for y in sets_of(*x)]
+
+
+def news(above, before):
+    """The comments that were not said before, without the settings of PLUMED."""
+    said = {spoken(x) for _, x in before}
+    return [x for x in above if re.search(r'[^\W\d_]', spoken(x[1])) and spoken(x[1]) not in said and not re.match(r'\s*#!\s*SET\b', x[1])]
+
+
+def label_of(comments):
+    return ', '.join(spoken(x).rstrip(' :') for _, x in comments[-2:])[:60]
+
+
+def begins(part, last, above, rows, shape):
+    """What some rows below a comment or names of columns are to the part of the file before: 'other' if they are another table, 'again' if the same columns come once more, or 'on' if it goes on."""
+    (before, rows0, (d0, wide0, plain0), _), (d, wide, plain_) = part, shape
+    fresh, own, own0 = [x for _, x in news(above, before)], heading_rows(rows), heading_rows(rows0)
+    it, old = heading_aside(fresh, d, wide), heading_aside([x for _, x in before], d, wide)
+    repeated = [x for _, x in own] == [x for _, x in own0]
+    if own and (fresh or not repeated):
+        return 'again' if repeated else 'other'
+    if d != d0 or wide != wide0 and (it.names or len(rows) > 1) or plain_ != plain0 and (plain0 or it.names):
+        return 'other'
+    if own0:
+        cells = [x for *_, c in cut(own0[-1:], d) for x in c]
+        old = Heading(cells, units=sum(bool(name_and_unit(x)[1]) for x in cells))
+    now, told = [x for _, x in above if spoken(x)], [x for _, x in before if spoken(x)]
+    shares = lambda a, b: any(x == y for x, y in zip(a, b))
+    others_ = [x for x in told if x != old.line]                # labels and remarks
+    alike = any(shares(it.names, heading_aside([x], d, wide).names) for x in others_) or old.line and spoken(old.line) in map(spoken, now)          # one of them is
+    if it.names and (it.sign in tuple('|;\t') or shares(it.names, old.names) or it.units or len(now) > max(1, len(others_)) or it.sign == old.sign == ',' and told[-1:] == [old.line]) and (not alike or shares(it.names, old.names)):
+        return 'other'
+    if not plain_ or not fresh and not own:
+        return ''
+    a, b = [[c for *_, c in cut(x if len(x) > 1 else y, d) if len(c) == wide and in_cell(c[0])[0] is not None] for x, y in ((blocks_of(last)[-1], last), (blocks_of(rows)[0], rows))]
+    if not a or not b or lines_of_map(a, b):
+        return 'on'
+    if fresh and alike:                                         # the same names under another comment, or a comment of the same kind
+        return 'again'
+    x, y = [[in_cell(c[0])[0] for c in t] for t in (a, b)]
+    if not in_order(x) or not in_order(y):
+        return 'on'
+    anew = abs(y[0] - x[0]) < abs(y[0] - x[-1])                 # and not where the rows before ended
+    if not fresh:
+        return 'other' if anew or covers(x, y) else 'on'
+    if it.names and not alike and not old.units and not own0 and (told[-1:] == [old.line] or not told) and not covers(x, y) and (anew or (above + rows)[0][0] - last[-1][0] > 1):
+        return 'other'
+    return 'again' if anew or covers(x, y) else 'on'
+
+
+def sets_of(above, rows, shape, name):
+    """A part of a file divided at its gaps, if the first column begins anew after each of them: what gnuplot calls data sets."""
+    whole = [[above, rows, shape, name]]
+    if not shape or not shape[2] or not 1 < len(blocks_of(rows)) < 200:
+        return whole
+    top = heading_rows(rows)
+    blocks = blocks_of(rows[len(top):])
+    cells = [[c for *_, c in cut(x, shape[0])] for x in blocks]
+    if len(blocks) < 2 or any(len(x) < 3 or {len(c) for c in x} != {shape[1]} or None in (in_cell(c[0])[0] for c in x) for x in cells):
+        return whole
+    for a, b in zip(cells, cells[1:]):
+        x, y = [[in_cell(c[0])[0] for c in t] for t in (a, b)]
+        if not in_order(x) or not in_order(y) or not covers(x, y) or lines_of_map(a, b):
+            return whole
+    return [[above, top + x, shape, ', '.join(filter(None, [name, 'set %d' % k]))] for k, x in enumerate(blocks, 1)]
+
+
+def one_table(path, aside, kept, d):
+    """The table in the rows of a file, cut at a sign, and the rows that belong to another one. aside: the comments."""
+    called = os.path.basename(path)
     rows = cut(kept, d) if d else []
     comma = not any(re.fullmatch(r'[-+−]?\d*\.\d+', x) for *_, c in rows for x in c) and any(
         re.fullmatch(r'[-+−]?\d*,\d+([eE][-+]?\d+)?', x) and (d != ',' or not re.fullmatch(r'[-+−]?\d{1,3}(,\d{3})+', x)) for *_, c in rows for x in c)
@@ -2025,32 +2212,41 @@ def table_in(path, lines):
     if k is None:
         raise InputError('%s holds no table: there are no columns with numbers.' % called)
     lame = lambda x: x and x.lower() in NOTHING or re.fullmatch(r'\W*\d[\d.,eE+-]*\W*', x)          # <0.1 or n/a, in a row without other numbers
-    heads = [i for i in range(k) if any(rows[i][2][1:]) and not any(map(lame, rows[i][2][1:]))]
-    head, second, start = [], [], k
+    size = {len(c) for *_, c in rows[k:k + 60]}
+    names_in = lambda i: rows[i][2] if d != ' ' or len(rows[i][2]) in size else heading_aside([rows[i][1]], d, len(rows[k][2])).names          # blanks also stand within a name, and between the words of a title
+    heads = [i for i in range(k) if any(rows[i][2][1:]) and not any(map(lame, rows[i][2][1:])) and names_in(i)]
+    head, second, start, names, below = [], [], k, rows[k][2], [c[0] for *_, c in rows[k + 1:k + 60]]
+    if not heads and below and len(set(names)) == len(names) and numeral(names[0], comma) is None and not heading_aside([x for n, x in aside if n < rows[k][0]], d, len(names)).names and (
+            not names[0] or re.fullmatch(NAMED_ROWS, names[0]) or re.fullmatch(STATE_NAMES, names[0]) or all(numeral(x, comma) is not None for x in below)):
+        heads, k = [k], k + 1                                   # the names of the columns are numbers
+    top = heads[-1] if heads else k
     if heads:
-        start, head = heads[-1] + 1, rows[heads[-1]][2]
+        start, head = top + 1, names_in(top)
         bare = [re.sub(r'^[(\[]|[)\]]$', '', x) for x in head]
-        if len(heads) > 1 and all(not x or is_unit(x, y) for x, y in zip(bare, rows[heads[-2]][2])):
-            head, second = rows[heads[-2]][2], bare
+        if len(heads) > 1 and all(not x or is_unit(x, y) for x, y in zip(bare, names_in(heads[-2]))):
+            top, head, second = heads[-2], names_in(heads[-2]), bare
+    left = []
     for i in range(k + 1, len(rows)):                           # words in all columns, after a gap or for the second time
         n, _, c = rows[i]
         if (c == head or n - rows[i - 1][0] > 1) and sum(map(bool, c)) > 1 and not full(c):
-            rows, rest = rows[:i], n
+            rows, left = rows[:i], [x for x in kept if x[0] >= n]
+            if d == ' ' and max(Counter(len(c) for *_, c in rows).values()) < .5 * i:          # a few words before the table
+                return None, left
             break
     data = rows[start:]
     wide = max(i for *_, c in data for i, x in enumerate(c, 1) if x)
     said = {m[1]: grace(m[2]) for m in (re.match(r'\s*@\s*(title|[xy]axis\s+label|s\d+\s+legend)\s+"(.*)"', x) for _, x in aside) if m}
     said = {' '.join(k.split()): v for k, v in said.items()}
-    quantity, own = '', []                                      # own: names that need no reading
+    quantity, own, topic = '', [], ''                           # own: names that need no reading
     if not heads and 'xaxis label' in said:
         quantity, own, units = of_grace(said, wide - 1)
         head, own, second = [said['xaxis label']] + own, [''] + own, [''] + units
     elif not heads:
-        head = heading_aside([x for n, x in aside if n < data[0][0]], d, wide)
+        head, topic, *_ = heading_aside([x for n, x in aside if n < data[0][0]], d, wide)
     wham, plain_ = 'Free' in head and ('Prob' in head or 'Pro' in head), [re.sub(r'_0\d{4}$', '', x) for x in head]
-    title = next((c[0] for *_, c in rows[:heads[0] if heads else k] if c[0] and not any(c[1:]) and len(c[0]) < 200), said.get('title', ''))
+    title = next((x if d == ' ' else c[0] for _, x, c in rows[:top] if len(x) < 200 and (d == ' ' or c[0] and not any(c[1:]))), said.get('title', topic))
     cells = [[c[i] if i < len(c) else '' for *_, c in data] for i in range(wide)]
-    columns, notes = [], ['%s holds another table from line %d on, which was not read.' % (called, rest)] if rest else []
+    columns, notes = [], []
     for i, column in enumerate(cells):
         if all(x.lower() in NOTHING for x in column):
             continue
@@ -2074,7 +2270,7 @@ def table_in(path, lines):
     x = columns[0]
     if len(columns) > 2 and x.values and x.head.lower() in ('', 'unnamed: 0') and x.values in ([float(n) for n in range(a, len(data) + a)] for a in (0, 1)):
         columns = columns[1:]                                   # the numbers of the rows, as pandas writes them
-    return Sheet(path, title, columns, [n for n, *_ in data], [x for _, x, _ in data], notes, quantity=quantity)
+    return Sheet(path, title, columns, [n for n, *_ in data], [x for _, x, _ in data], notes, quantity=quantity, topic=topic), left
 
 
 def of_grace(said, n):
@@ -2161,7 +2357,7 @@ def bare(text):
 
 def error_of(name):
     """What a column is the error of: 'pmf' for 'PMF err' and 'σ(PMF)', nothing for 'error' alone. None if it is no error."""
-    text = name.lower().replace('_', ' ').replace('−', '-')
+    text = re.split(r'\s=\s', name.lower().replace('_', ' ').replace('−', '-'))[0].strip()
     if re.fullmatch(ERROR, text):
         return ''
     m = re.fullmatch(r'(.+?)[ (\[]+%s[)\]]?' % ERROR, text) or re.fullmatch(r'%s[ (\[]+(.+?)[)\]]?' % ERROR, text)
@@ -2198,7 +2394,7 @@ class Plot:
 
     def words(self):
         """'PMF against CV', 'kcat and Km by Variant'"""
-        what = self.axis if self.axis and len(self.ys) > 1 else join([self.ys[0].name] + [y.word for y in self.ys[1:]]) if len(self.ys) < 4 and all(y.head for y in self.ys) else 'Values' if self.sheets[0].typed else stem_of(self.sheets[0].path)
+        what = self.axis if self.axis and len(self.ys) > 1 else join([self.ys[0].short] + [y.word for y in self.ys[1:]]) if len(self.ys) < 4 and all(y.head for y in self.ys) else 'Values' if self.sheets[0].typed else stem_of(self.sheets[0].path)
         axes = join([c.word for c in (self.x, self.over) if c])
         return '%s %s %s' % (what, 'against' if self.kind in ('line', 'points') else 'over' if self.over else 'by', axes) if self.x.head else what
 
@@ -2309,12 +2505,14 @@ def find_basins(y):
     kept = {n: c for _, n, c in sorted(out, reverse=True)[:4]}
     kept.update({c: None for c in home if home[c] == c and v[cells[c]] < up})          # the lowest of every part that is cut off from the others
 
+    order = sorted(kept, key=lambda n: (v[cells[n]], kept[n] is not None))[:5]          # of several at the same height the last one that is left comes first
+
     def goal(n):
-        while n is not None and n not in kept:
-            n = into.get(n)
+        while n not in order:
+            n = into[n]
         return n
 
-    return [(cells[n], None if kept[n] is None else cells[kept[n]], None if kept[n] is None else cells[goal(into[n])]) for n in sorted(kept, key=lambda n: v[cells[n]])[:5]]
+    return [(cells[n], None if kept[n] is None else cells[kept[n]], None if kept[n] is None else cells[goal(into[n])]) for n in order]
 
 
 def plot_of(t, d):
@@ -2323,7 +2521,8 @@ def plot_of(t, d):
 
     def column(title, ref):
         """The one that the input means by its heading, the name without the unit, or its number."""
-        hits = [c for c in cols if c.head == ref] or [c for c in cols if bare(ref) and bare(ref) in (bare(c.name), bare(c.head))] or [c for c in cols if ref == str(c.at)]
+        place, ref = [c for c in cols if c.at == ref], str(ref)
+        hits = place or [c for c in cols if c.head == ref] or [c for c in cols if bare(ref) and bare(ref) in (bare(c.name), bare(c.head))] or [c for c in cols if ref == str(c.at)]
         if not hits:
             raise InputError('%s has no column "%s". It has %s.' % (called, ref, listed(['"%s"' % (c.head or c.name) for c in cols], 20)))
         return hits[0].called(title) if title else hits[0]
@@ -2413,7 +2612,7 @@ def short_names(paths):
 
 
 def one_figure(plots, names_, d):
-    """The curves or maps of several files in one figure."""
+    """The curves or maps of several files, or of several tables in one file, in one figure."""
     maps = all(t.over for t in plots)
     if not maps and any(t.kind not in ('line', 'points') for t in plots):
         raise InputError('Several files can only share a figure if their columns are numbers against numbers. Give each file a table of its own.')
@@ -2422,33 +2621,50 @@ def one_figure(plots, names_, d):
     for y, name in zip(ys, [name if len(t.ys) == 1 else '%s, %s' % (name, y.name) for t, name in zip(plots, names_) for y in t.ys]):
         y.name = name
     x, over = plots[0].x, plots[0].over
-    name = '%s %s' % (title, 'over %s and %s' % (x.word, over.word) if maps else 'against ' + x.word) if title and x.head else ' '.join(names_[:4])
-    out = Plot('map' if maps else 'line' if all(t.kind == 'line' for t in plots) else 'points', x, ys, d.get('name') or name, d.get('axis') or title, over)
-    out.parts, out.found, out.remarks, out.own_axis = list(zip(names_, plots)), not d.get('name'), remarks(d), d.get('axis', '')
+    topics = {t.topic for p in plots for t in p.sheets}
+    name = topics.pop() if len(topics) == 1 and topics != {''} else '%s %s' % (title, 'over %s and %s' % (x.word, over.word) if maps else 'against ' + x.word) if title and x.head else ' '.join(names_[:4]) if len({t.path for p in plots for t in p.sheets}) > 1 else stem_of(x.table.path)
+    typed = {t.own_axis for t in plots}
+    typed = d.get('axis') or (typed.pop() if len(typed) == 1 else '')
+    out = Plot('map' if maps else 'line' if all(t.kind == 'line' for t in plots) else 'points', x, ys, d.get('name') or name, typed or title, over)
+    out.parts, out.found, out.remarks, out.own_axis = list(zip(names_, plots)), not d.get('name'), remarks(d), typed
     return out
+
+
+def covers(a, b):
+    """Whether the stretch that two curves have together is covered by both of them for the most part."""
+    (a, b), (c, e) = [(min(v), max(v)) for v in (a, b)]
+    return min(b, e) - max(a, c) >= .5 * (max(b, e) - min(a, c))
+
+
+def told_apart(plots, root):
+    """What tells figures from several files apart, or from several tables of one file."""
+    first = [t.sheets[0] for t in plots]
+    paths = list(dict.fromkeys(t.path for t in first if not t.typed))
+    files = dict(zip(paths, short_names([relative_path(f, root) for f in paths])))
+    out = ['set %d' % k if t.typed else ', '.join([files[t.path]] * (len(paths) > 1) + [t.label or t.topic or 'line %d' % t.at[0]] * (sum(x.path == t.path for x in first) > 1)) or files[t.path] for k, t in enumerate(first, 1)]
+    return out if len(set(out)) == len(out) else [relative_path(t.place, root) for t in first]
 
 
 def compared(plots, root):
     """Curves of the same quantity along the same stretch of the same coordinate go into one figure, and so do up to four maps of the same places."""
     def key(t):
-        return [t.kind] + [(c.name, c.unit) for c in (t.x, t.over, t.ys[0]) if c]
+        return [t.kind, t.sheets[0].topic] + [(c.name, c.unit) for c in (t.x, t.over, t.ys[0]) if c]
 
-    def near(a, b):
-        """Whether the longer of two stretches is covered by half."""
-        (a, b), (c, e) = [(min(v), max(v)) for v in (a, b)]
-        return min(b, e) - max(a, c) >= .5 * (max(b, e) - min(a, c))
+    def sections(a, b):
+        """Whether both stand in one file, which calls the second something else."""
+        return a.sheets[0].path == b.sheets[0].path and b.sheets[0].label
 
     groups = []
     for t in plots:
         single = t.kind in ('line', 'map') and len(t.ys) == 1
         for g in groups if single else ():
-            if len(g[0].ys) == 1 and key(g[0]) == key(t) and len(g) < (4 if t.over else math.inf) and all(
-                    near([p.values[k] for k in g[0].ys[0].rows], [q.values[k] for k in t.ys[0].rows]) for p, q in ((g[0].x, t.x), (g[0].over, t.over)) if p):
+            if len(g[0].ys) == 1 and key(g[0]) == key(t) and len(g) < (4 if t.over else math.inf) and (sections(g[-1], t) or all(
+                    covers([p.values[k] for k in g[0].ys[0].rows], [q.values[k] for k in t.ys[0].rows]) for p, q in ((g[0].x, t.x), (g[0].over, t.over)) if p)):
                 g.append(t)
                 break
         else:
             groups.append([t])
-    return [g[0] if len(g) == 1 else one_figure(g, short_names([relative_path(t.sheets[0].path, root) for t in g]), {}) for g in groups]
+    return [g[0] if len(g) == 1 else one_figure(g, told_apart(g, root), {}) for g in groups]
 
 
 def error_column(y):
@@ -2471,11 +2687,11 @@ def table_input(t, root, whole=False):
     if sheet.typed:
         out['columns'] = {c.head: [v if v is None or v % 1 or abs(v) > 1e15 else int(v) for v in c.values] if c.values else c.cells for c in sheet.columns}
     elif len(t.parts) > 1:
-        out['file'] = {name: relative_path(x.sheets[0].path, root) for name, x in t.parts}
+        out['file'] = {name: relative_path(x.sheets[0].place, root) for name, x in t.parts}
         if whole or any(name.isdigit() for name in out['file']):          # JavaScript sorts such names
             out['file'] = [{a: x} for a, x in out['file'].items()]
     else:
-        out['file'] = relative_path(sheet.path, root)
+        out['file'] = relative_path(sheet.place, root)
     out.update(plot=t.kind, x=[ref(first.x), ref(first.over)] if first.over else ref(first.x), y=[ref(y) for y in first.ys])
     found = [error_column(y) for y in first.ys]
     if whole or any(found) or sheet.errors:
@@ -2492,15 +2708,47 @@ def in_order(values):
     return places > 1 and (2 * places > len(v) or len(v) > 500) and (all(a <= b for a, b in pairs) or all(a >= b for a, b in pairs))
 
 
+def spoken(x):
+    """A comment without the signs that it begins with."""
+    return re.sub(r'^\s*"?(#!?\s*FIELDS\b|[#@/!]+)', '', x).strip()
+
+
+Heading = namedtuple('Heading', 'names topic line sign units', defaults=([], '', '', '', 0))
+NO_COORDINATE = (r'(?i)(wild|double|triple|the|of|for|with|from|after|before|without|first|second|third|last|only|and|all|this|these|made-up|some|my|our|examples?|results?|data|set|chain|system|'
+                 r'written|created|generated|made|printed|output|input|files?|by|using)')          # no first column is called so
+COORDINATE = r'(?i)[^\W\d_]|time|temp(erature)?|dist(ance)?|separation|bond|angle|dihedral|torsion|phi|psi|chi\d?|xi|cv\d?|rc|(reaction )?coord(inate)?|progress|conc(entration)?|ph|λ|lambda|bin|point|res(idues?|id|nr)?|frames?|steps?|cycles?|iterations?|index|atoms?|windows?|images?'
+
+
 def heading_aside(comments, d, wide):
-    """The names of the columns in the comments above them."""
-    for x in reversed([x for x in comments if not re.match(r'\s*#!\s*SET\b', x)]):
-        x = re.sub(r'^\s*"?(#!?\s*FIELDS\b|[#@/!]+)', '', x)
-        for names in (cut([(1, x)], d), [(1, x, re.split(r'\s+(?![(\[])', x.strip()))]):
-            names = [y for y in names[0][2] if y] if names else []
-            if len(names) == wide and not all(numeral(y) is not None for y in names):
-                return names
-    return []
+    """What the comments above a table say, as in '# PMF: xi | F (kcal/mol)': the names of its columns, what it shows, the comment, the sign between the names, and how many have units.
+    The nearest comment counts, unless another knows more units, or has a sign between the names instead of blanks."""
+    best, most, near = Heading(), (-1, 0), True
+    for line_ in [x for x in comments[::-1] if spoken(x) and not re.match(r'\s*#!\s*SET\b', x)]:
+        x, fields = spoken(line_), re.match(r'\s*#!\s*FIELDS\b', line_)
+        m = re.match(r'([^|,;\t]{1,60}?):\s+(\S.*)', x)
+        for topic, text in ([(m[1], m[2])] if m else []) + [('', x)]:
+            for sign in dict.fromkeys(d + '|;\t, '):
+                if sign == ' ':
+                    ways = [cut([(1, text)], ' '), [(1, text, re.split(r'\s+(?![(\[])', text))]]
+                else:
+                    ways = [cut([(1, text)], d) if sign == d else [(1, text, re.split(r'\s+\|\s+' if sign == '|' else r'\s*%s\s*(?![^()\[\]]*[)\]])' % sign, text))]]
+                for names in ways:
+                    names = [y for y in names[0][2] if y] if names else []
+                    if len(names) != wide or '|' in names or all(numeral(y) is not None for y in names):
+                        continue
+                    if sign in ' ,' and (re.match(NO_COORDINATE + r'(\s|$)', names[0]) or wide == 2 and re.fullmatch(r'([^\W\d_]+ )?\d+' if sign == ',' else r'\d+', names[1])):
+                        continue                                # wild type, or set 1
+                    if sign == ' ' and (in_cell(names[0])[0] is not None or any(re.fullmatch(r'.*[,;:]|[=+/<>→-]+', y) for y in names[:-1])):
+                        continue                                # the words of a sentence
+                    if any(re.match(r'[-+]?\d[\d.]*\s+\S', y) and (sign != d or in_cell(y)[0] is None) or sign not in (d, ' ') and re.search(r'\d\.\d', re.sub(r'\([^)]*\)', '', y)) for y in names):
+                        continue                                # words about results: 27 windows, 20 ps
+                    units = sum(bool(unit) and numeral(name) is None for name, unit in map(name_and_unit, names))
+                    known = bool(re.fullmatch(COORDINATE, name_and_unit(names[0])[0]) and not re.fullmatch('(?i)direction|component|axis|average', names[-1]))
+                    rank = units, 2 if fields or known or sign in '|;\t' else 0 if topic and sign == ' ' else 1
+                    if rank > most and (near or units or known or sign in d + ' |;\t' or not most[1] and all(len(y) < 25 for y in names)):
+                        best, most = Heading(names, '' if re.fullmatch('(?i)columns?|fields?|format|head(er|ing)?|data|legend|order|note|where', topic) else topic, line_, '|' if fields or known else sign, units), rank
+        near = False
+    return best
 
 
 # ---------------------------------------------------------------- jobs to states
@@ -3726,7 +3974,7 @@ def value(k, v, where):
     if k in ('x', 'y', 'error'):                                # columns: "PMF", 2, {"New name (unit)": "PMF"}, or a list of these for y and error
         many = [y for x in (v if isinstance(v, list) else [v]) for y in (x.items() if isinstance(x, dict) else [('', x)])]
         good = (many or k == 'error') and all(isinstance(x, str) and (x.strip() or k == 'error') or isinstance(x, int) and not isinstance(x, bool) for _, x in many) and (k != 'x' or len(many) < 3)
-        return [(a, str(x)) for a, x in many] if good else wrong('the heading of a column or its number' + (', or a list of two for a map' if k == 'x' else ', or a list of these'))
+        return many if good else wrong('the heading of a column or its number' + (', or a list of two for a map' if k == 'x' else ', or a list of these'))
     if k == 'file':                                             # "pmf.csv", {"WT": "wt.csv", "H7R": "h7r.csv"}, or a list of these
         many = [y for x in (v if isinstance(v, list) else [v]) for y in (x.items() if isinstance(x, dict) else [('', x)])]
         return many if many and all(isinstance(x, str) and x.strip() for _, x in many) else wrong('the name of a file, or an object like {"WT": "wt.csv", "H7R": "h7r.csv"}')
@@ -3820,10 +4068,12 @@ def take_rows(g, spec, p, sheets):
             if not t:
                 rest.append(name)
                 continue
-            if t.path not in known:                             # the first row of every line and every name
+            line = int(full.rpartition('#')[2]) if full not in sheets else 0
+            t = next((x for x in t.more if line in x.at), t)
+            if t.place not in known:                            # the first row of every line and every name
                 names, energies, _ = states_of(t, 'any') or ((), {}, '')
-                known[t.path] = energies, dict(list(zip(map(bare_, names), range(len(names))))[::-1] + list(zip(t.at, range(len(t.at))))[::-1])
-            (energies, rows), line = known[t.path], int(full.rpartition('#')[2]) if full not in sheets else 0
+                known[t.place] = energies, dict(list(zip(map(bare_, names), range(len(names))))[::-1] + list(zip(t.at, range(len(t.at))))[::-1])
+            energies, rows = known[t.place]
             hit = rows.get(line or bare_(x['label']))
             typed = {k.lstrip('d') for k in x if k in ENERGY_KEYS}
             found = {k: t.num(c, hit) for k, c in energies.items() if hit is not None and c.values[hit] is not None}
@@ -3939,13 +4189,16 @@ def build(p, reader):
     if 'folder' in spec:
         p.files = files_below(root, closed)
     figures_ = [dict({k: spec[k] for k in TABLE_KEYS if k in spec and k not in ('name', 'file', 'columns')}, **d) for d in spec.get('tables', ())]
-    named = set()                                               # files that are asked for by name, or by the end of it
+    line_in = lambda g: int((re.search(r'#(\d+)$', g) or [0, 0])[1])          # 'pmf.txt#20' is the table in pmf.txt that line 20 belongs to
+    named, lines_ = set(), {}                                   # files that are asked for by name, or by the end of it; the lines of tables in them, 0 for the whole file
     if 'files' in spec:
         for g in spec['files']:
             hit = matching(None, g, root)
             if not hit:
                 raise InputError('No file matches "%s".' % g)
             p.files += [f for f in hit if f not in p.files]
+            for f in hit:
+                lines_.setdefault(f, set()).add(0 if os.path.isfile(os.path.join(root, g)) else line_in(g))
             named |= set(hit) if re.search(r'\.\w+$|^[^*?]+$', os.path.basename(g)) and hit != files_below(os.path.join(root, g)) else set()
         if 'folder' not in spec and p.files:
             p.root = root = os.path.commonpath([os.path.dirname(f) for f in p.files])
@@ -3962,10 +4215,10 @@ def build(p, reader):
             hit = [f for f in matching(None, g, root) if os.path.isfile(f)]
             if not hit:
                 raise InputError('No file matches "%s".' % g)
-            found += [(name if len(hit) == 1 else '', f) for f in hit]
+            found += [(name if len(hit) == 1 else '', f, 0 if os.path.isfile(os.path.join(root, g)) else line_in(g)) for f in hit]
         d['file'] = found
-        p.files += [f for _, f in found if f not in p.files]
-        named |= {f for _, f in found}
+        p.files += [f for f in dict.fromkeys(f for _, f, _ in found) if f not in p.files]
+        named |= {f for _, f, _ in found}
     if not p.files and not figures_ and not any(isinstance(x, dict) and set(x) & set(ENERGY_KEYS) for x in wanted):
         raise InputError('Nothing to read: give a "folder", or "states" with numbers.' if 'folder' not in spec else 'The folder %s is empty.' % root)
 
@@ -4023,6 +4276,9 @@ def build(p, reader):
 
     if listed_ or figures_ and spec.get('sets') == []:
         p.sets = [listed_set(g, list(own.values()) + pools.get(g.get('level', ''), []), own, p) for g in listed_]
+        for g in p.sets:                                        # what is to be said about the tables that the numbers come from
+            places = {x for s in g.states for x in s.rows.values()}
+            g.checks += [c for f, first in sheets.items() for t in [first] + first.more if any('%s#%d' % (f, n) in places for n in t.at) for c in t.notes]
         now = {g.energy for g in p.sets}                        # that something lacks another energy is no reason
         past = set() if 'auto' in now else {v for k, v in MISSING.items() if k not in now}
         known = {k: v for k, v in known.items() if v not in past}
@@ -4040,20 +4296,27 @@ def build(p, reader):
         if 'columns' in d:
             p.tables.append(plot_of(typed_table(d, p, sum('columns' in x for x in figures_[:n])), d))
             continue
-        for _, f in d['file']:
+        for _, f, _ in d['file']:
             if f not in sheets:
                 raise InputError(bad.get(f) or '%s is an output of a program and no table.' % os.path.basename(f))
-        plots = [plot_of(sheets[f], d) for _, f in d['file']]
-        names_ = [a or b for (a, _), b in zip(d['file'], short_names([relative_path(f, root) for _, f in d['file']]))]
+        plots = [plot_of(sheets[f].with_line(n), d) for _, f, n in d['file']]
+        names_ = [a or b for (a, *_), b in zip(d['file'], told_apart(plots, root))]
         p.tables.append(plots[0] if len(plots) == 1 else one_figure(plots, names_, d))
-    rows, plots, shown = {v for x in p.rows.values() for v in x.values()}, [], {f for d in figures_ for _, f in d.get('file', ())}
-    taken = {file_of(f) for f in rows}
-    for f, t in sheets.items():                                 # tables that no state and no figure of the input names
-        kind = spec.get('type', '')
-        found = states_of(t, '' if kind == 'auto' else kind) if f not in taken | shown and not set(spec) & {'plot', 'x', 'y'} else None
-        if f in taken:
+    rows, plots, shown = {v for x in p.rows.values() for v in x.values()}, [], {t.place for x in p.tables for t in x.sheets}
+    for f, t in [(f, t) for f, first in sheets.items() for t in [first] + first.more]:          # tables that no state and no figure of the input names
+        kind, first, asked = spec.get('type', ''), sheets[f], lines_.get(f, set())
+        used = {x.place: any('%s#%d' % (f, n) in rows for n in x.at) for x in [first] + first.more}
+        others_ = any(used.values()) or bool(shown & set(used))
+        if used[t.place]:
             p.left += [Left(x, known.get(x) or 'not in the list of states', None) for x in ('%s#%d' % (f, n) for n in t.at) if x not in rows]
-        elif found:
+            continue
+        if t.place in shown:
+            continue
+        if not (any(n and first.with_line(n) is t for n in asked) or (0 in asked or not asked) and (t is first and 0 in asked if others_ else not t.spare)):
+            p.idle.append(t.place)
+            continue
+        found = states_of(t, '' if kind == 'auto' else kind) if not set(spec) & {'plot', 'x', 'y'} else None
+        if found:
             d, left = set_of(t, *found)
             d = take_rows(dict(d, **{k: spec[k] for k in SET_KEYS if k in spec and k not in ('name', 'states', 'reference')}), spec, p, sheets)
             g = listed_set(d, [], own, p)
@@ -4065,12 +4328,22 @@ def build(p, reader):
                 g.checks.append('The column%s %s of %s %s not in this paper.' % ('s' * (len(more) > 1), listed(more), os.path.basename(f), 'are' if len(more) > 1 else 'is'))
             p.sets.append(g)
             p.left += left
-        elif f not in shown:
+            continue
+        try:
             plots.append(plot_of(t, {k: spec[k] for k in TABLE_KEYS if k in spec and k not in ('name', 'file', 'columns')}))
+        except InputError:
+            if t is first or t.place in asked:
+                raise
+            p.idle.append(t.place)                              # it has no such columns
     plots = compared(plots, root)
     extra = [x for x in plots if not all(t.path in named for t in x.sheets)][MOST:]
-    p.idle += [t.path for x in extra for t in x.sheets]
+    p.idle += [t.place for x in extra for t in x.sheets]
     p.tables += [x for x in plots if x not in extra]
+    for name in [x for x, n in Counter(t.name for t in p.tables).items() if n > 1]:          # a reader must see which is which
+        alike = [t for t in p.tables if t.name == name and t.found and len(t.sheets) == 1]
+        more = told_apart(alike, root)
+        for t, x in zip(alike, more):
+            t.name += ', ' + x if more.count(x) == 1 else ''
     p.other = len([f for f in others if f not in sheets])
 
     zero = spec.get('reference')
@@ -6845,7 +7118,7 @@ def view(p):
         tables.append({
             'name': t.name, 'kind': t.kind, 'several': many, 'x': sheet.called(first.x), 'xname': t.x.title,
             'over': sheet.called(first.over) if t.over else '', 'overname': t.over.title if t.over else '', 'map': [sheet.called(c) for c in ((first.x, first.over) if t.over else sheet.grid)], 'axis': t.own_axis or t.axis or shared_words(drawn) if shared else None, 'checks': t.checks,
-            'curves': [{'label': name if many else y.title, 'ref': sheet.called(y), 'error': error_column(y), 'files': [place_of(Src(x.sheets[0].path, 0, ''), p)]}
+            'curves': [{'label': name if many else y.title, 'ref': sheet.called(y), 'error': error_column(y), 'files': [place_of(Src(x.sheets[0].place, 0, ''), p)]}
                        for name, x in t.parts for y in (x.ys[:1] if many else x.ys)],
             'columns': [{'ref': sheet.called(c), 'title': c.title, 'numbers': bool(c.values), 'error': error.get(id(c), '')} for c in sheet.columns]})
     return {'sets': sets, 'tables': tables, 'idle': [relative_path(f, p.root) for f in p.idle], 'left': [{'file': place_of(Src(l.file, 0, ''), p), 'why': l.why, 'line': l.src.line if l.src else 0} for l in p.left], 'used': p.used,

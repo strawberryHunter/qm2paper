@@ -62,7 +62,7 @@ This page was made from the four files in [`examples/tables`](examples/tables). 
 | calculated next to measured values | points around the line of equal values, with the mean deviation and the correlation |
 | names with values, such as k<sub>cat</sub> by variant | values with their errors, in a figure and a table |
 
-Units come from the headings: `PMF (kcal/mol)`, `PMF / kcal/mol` and `pmf_kcal_mol` are the same. A column called `error`, `SD`, `SE` or `±` belongs to the one before it, and `12.3 ± 0.4` in one cell is fine too. Files of PLUMED, WHAM and GROMACS (`.xvg`) can be used as they are. If you want something else, choose it in the browser, with `-x`, `-y` and `--plot`, or in a JSON file.
+Units come from the headings: `PMF (kcal/mol)`, `PMF / kcal/mol` and `pmf_kcal_mol` are the same. A column called `error`, `SD`, `SE` or `±` belongs to the one before it, and `12.3 ± 0.4` in one cell is fine too. Files of PLUMED, WHAM and GROMACS (`.xvg`) can be used as they are. A file may hold several tables below each other: each gets a figure, and the same curve for two systems shares one. If you want something else, choose it in the browser, with `-x`, `-y` and `--plot`, or in a JSON file.
 
 Methods and references cannot be read from a table, so that part is yours to write.
 
@@ -165,7 +165,7 @@ A table is an object with a `file` or `columns` and, if you want something else 
 
 | Key | Value |
 |---|---|
-| `file` | a CSV or Excel file. Several share a figure: `["wt.csv", "h7r.csv"]`, or with names `{"WT": "wt.csv", "H7R": "h7r.csv"}` |
+| `file` | a CSV or Excel file, or `pmf.txt#20` for the table in it that line 20 belongs to. Several share a figure: `["wt.csv", "h7r.csv"]`, or with names `{"WT": "wt.csv", "H7R": "h7r.csv"}` |
 | `columns` | the numbers themselves: `{"CV (Å)": [1, 2, 3], "PMF (kcal/mol)": [0, 18, -2]}`. From Python these may be arrays |
 | `plot` | `line`, `points`, `map`, `bars` (a row for every name) or `none` (the table alone) |
 | `x`, `y`, `error` | columns by their heading or number. `y` and `error` may be lists, `x` is a list of two for a map. `{"ξ (Å)": "CV"}` gives a column another name |

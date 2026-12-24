@@ -1022,6 +1022,21 @@ class Clicks:
         chooser.value.set_files(self.at('all'))
         self.becomes(lambda: (page.inner_text('#where'), self.figures()), ('all', ['PMF against CV']))
 
+    def test_several_tables_in_one_file(self):
+        """Every curve is a figure, and the lists around them can be added."""
+        self.write('pmf.txt', base.Tables.REPORT)
+        page = self.start(cwd=self.dir)
+        page.set_input_files('#filesinput', self.at('pmf.txt'))
+        self.becomes(self.figures, ['s1 PMF', 's2 PMF'])
+        page.click('li:has-text("pmf.txt#16") >> text=Add')
+        self.becomes(self.figures, ['s1 PMF', 's2 PMF', 'target, <xi>, and C-H by s2 window'])
+        self.assertIn('pmf.txt#4', page.inner_text('aside'))
+        self.says('s2 PMF')
+        page.click('[aria-label="Leave out s1 PMF"]')
+        self.becomes(self.figures, ['s2 PMF', 'target, <xi>, and C-H by s2 window'])
+        page.click('li:has-text("s1 PMF") >> text=Put back')
+        self.becomes(self.figures, ['s1 PMF', 's2 PMF', 'target, <xi>, and C-H by s2 window'])
+
     def test_pasted_cells(self):
         """Copied in a spreadsheet, pasted with the keys: nothing needs to be saved as a file."""
         page = self.start(cwd=self.dir)

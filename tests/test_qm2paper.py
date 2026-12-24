@@ -3153,6 +3153,30 @@ class WithTables(Folder):
 
 class Tables(WithTables):
     """CSV files and other columns of numbers."""
+    REPORT = '''# Umbrella sampling of an example, made-up numbers
+# s1 result: R +0.00 (xi -1.00), TS +9.10 (xi +0.00)
+# s1 window | target | <xi> | C-H
+w01 | -1.0 | -0.97 | 1.11
+w02 | 0.0 | 0.05 | 1.31
+w03 | 1.0 | 0.98 | 2.61
+#
+# s1 PMF: xi | F kcal/mol (first state = 0, smoothed) | half1 | half2
+-1.0 0.00 0.1 -0.1
+-0.5 4.10 4.2 4.0
++0.0 9.10 9.3 +nan
++0.5 5.30 5.1 5.5
++1.0 2.00 2.2 1.8
+#
+# s2 window | target | <xi> | C-H
+w01 | -0.5 | -0.52 | 1.12
+w02 | 0.5 | 0.49 | 2.25
+#
+# s2 PMF: xi | F kcal/mol (first state = 0, smoothed) | half1 | half2
+-0.5 0.00 0.2 -0.2
++0.0 6.40 6.3 6.5
++0.5 3.20 3.0 3.4
++1.0 -4.00 -4.1 -3.9
+'''
 
     def columns(self, text, name='a.csv', encoding='utf-8'):
         """[(name, unit, values)] of the columns; the cells for one that holds words."""
@@ -3213,6 +3237,23 @@ class Tables(WithTables):
                          [('Coordinate', '', [1.05, 1.15]), ('Free energy', '', [.5, 0.]), ('+/-', '', [.02, .03]), ('Probability', '', [.1, .9]), ('+/-', '', [.01, .02])])
         self.assertEqual(self.columns('1.0 0.0\n1.5 12.3\n', 'bare.dat'), [('Column 1', '', [1., 1.5]), ('Column 2', '', [0., 12.3])])
 
+    def test_headings_that_are_numbers(self):
+        """Runs 1 to 3, or temperatures. The first row is a heading if its first cell does not go with those below."""
+        for text, want in (('Time (ns),1,2,3\n0.0,0.1,0.2,0.1\n0.1,0.2,0.2,0.3\n0.2,0.3,0.1,0.2\n', ['Time (ns)', '1', '2', '3']), ('Variant,298,310\nWT,1.0,2.0\nH7R,3.0,4.0\n', ['Variant', '298', '310']),
+                           (',298,310\nWT,1.0,2.0\nH7R,3.0,4.0\n', ['', '298', '310']), ('Runs of the mutant\nt 1 2\n0 1.0 2.0\n1 2.0 3.0\n', ['t', '1', '2']), ('WT,1.0,2.0\nH7R,3.0,4.0\n', ['', '', '']),
+                           ('CV,PMF\nstart,0\n1,2\n2,3\n', ['CV', 'PMF']), ('# a b c\nstart 0 1\n1 2 3\n2 3 4\n', ['a', 'b', 'c']), ('start,0,0\n1,2,3\n2,3,4\n', ['', '', ''])):
+            with self.subTest(text):
+                t = qp.read_table(self.put('a.csv', text))
+                self.assertEqual(([c.head for c in t.columns], len(t.at)), (want, text.count('\n') - (want[-1] != '' and text[:2] != '# ') - ('Runs' in text) - (text[:2] == '# ')))
+
+    def test_words_above_columns_with_blanks(self):
+        """A line above the names, or one whose words do not fit the columns, is a title."""
+        for text, want in (('RMSD of the protein\ntime rmsd\n0 1.0\n1 2.0\n', ('RMSD of the protein', ['time', 'rmsd'])), ('Runs of the mutant\n5 1.0 2.0\n6 2.0 3.0\n', ('Runs of the mutant', ['', '', ''])),
+                           ('residue PMF (kcal/mol)\n1 1.0\n2 2.0\n', ('', ['residue', 'PMF (kcal/mol)'])), ('Free energy\nCV (A) PMF (kcal/mol)\n1 1.0\n2 2.0\n', ('Free energy', ['CV (A)', 'PMF (kcal/mol)'])),
+                           ('time d\n(ns) (nm)\n0 1.0\n1 2.0\n', ('', ['time', 'd']))):
+            t = qp.read_table(self.put('a.dat', text))
+            self.assertEqual((t.title, [c.head for c in t.columns]), want, text)
+
     def test_what_gromacs_draws(self):
         """The label of the axis is the quantity of all curves. Units in a row belong to them in their order, or by their names."""
         def plot(title, label, *legends):
@@ -3249,12 +3290,114 @@ class Tables(WithTables):
         self.assertEqual([c[0] for c in self.columns('#Frame   RMSD_00001   Dis_00002\n' + rows, 'r.dat')], ['Frame', 'RMSD', 'Dis'])
         self.assertEqual([c[0] for c in self.columns('#Frame   RMSD_00001   RMSD_00002\n' + rows, 'r.dat')], ['Frame', 'RMSD 00001', 'RMSD 00002'])          # there they tell them apart
 
+    def test_several_tables_in_one_file(self):
+        """Comments divide a file where the columns change. The curves count, the lists around them wait until somebody asks."""
+        see = lambda t: [(x.title, x.at[0], [c.title for c in x.columns], x.spare) for x in [t] + t.more]
+        t = qp.read_table(self.put('pmf.txt', self.REPORT))
+        self.assertEqual(see(t), [('s1 PMF', 9, ['xi', 'F (kcal/mol)', 'half1', 'half2'], False), ('', 4, ['s1 window', 'target', '<xi>', 'C-H'], True),
+                                  ('', 16, ['s2 window', 'target', '<xi>', 'C-H'], True), ('s2 PMF', 20, ['xi', 'F (kcal/mol)', 'half1', 'half2'], False)])
+        self.assertEqual((t.columns[1].values, t.columns[3].values, t.notes, t.more[2].columns[1].values), ([0., 4.1, 9.1, 5.3, 2.], [-.1, 4., None, 5.5, 1.8], [], [0., 6.4, 3.2, -4.]))
+        lists = '\n'.join(x for x in self.REPORT.split('\n') if x[:1] in '#w' and 'PMF' not in x)
+        self.assertEqual([(x[1], x[3]) for x in see(qp.read_table(self.put('lists.txt', lists)))], [(4, False), (10, False)])          # nothing but lists
+        t = qp.read_table(self.put('two.csv', 'State,G\nR,0\nTS,17.5\n\nVariant,k\nWT,3.2\nH7R,1.0\n'))
+        self.assertEqual((see(t), t.notes), ([('', 2, ['State', 'G'], False), ('', 6, ['Variant', 'k'], False)], []))
+        t = qp.read_table(self.put('sum.dat', '# x a b\n1 2 3\n2 3 4\n3 4 5\n# mean of all\nmean 3 4\n'))
+        self.assertEqual((t.columns[0].values, [x.at for x in t.more]), ([1., 2., 3.], [[6]]))
+
+    def test_sections_of_one_file(self):
+        """The same columns once more are another curve, and the comment above says which."""
+        t = qp.read_table(self.put('a.dat', '# made-up numbers\n# x (Å)  y (kcal/mol)\n# wild type\n1 0.0\n2 5.0\n3 1.0\n\n# mutant\n1 0.0\n2 7.0\n3 -1.0\n'))
+        self.assertEqual([(x.label, x.at, [c.title for c in x.columns], x.columns[1].values, x.spare) for x in [t] + t.more],
+                         [('wild type', [4, 5, 6], ['x (Å)', 'y (kcal/mol)'], [0., 5., 1.], False), ('mutant', [9, 10, 11], ['x (Å)', 'y (kcal/mol)'], [0., 7., -1.], False)])
+
+    def test_headings_and_labels(self):
+        """A comment above the next rows is a heading if it has units, a sign between the names, a name of the heading before, or its place. Otherwise it says what is new about the same columns."""
+        a, b, far = '1 0.0\n2 5.0\n3 1.0\n', '1 0.0\n2 7.0\n3 -1.0\n', '0 3\n60 4\n120 5\n'
+        xy, cells = '# x (Å)  y (kcal/mol)\n', lambda x: x.replace(' ', ',')
+        for text, want in (('# x (Å)  p (atm)\n' + a + '# t (ns)  q (K)\n' + b, ['x (Å) | p (atm)', 't (ns) | q (K)']), ('# x (Å)  p\n' + a + '# t (ns)  q\n' + b, ['x (Å) | p', 't (ns) | q']),
+                           ('# time rmsd\n' + a + '# time rg\n' + b, ['time | rmsd', 'time | rg']), ('# time (ns) RMSD\n' + a + '\n\n# time (ns) Rg\n' + b, ['time (ns) | RMSD', 'time (ns) | Rg']),
+                           ('# r a b\n1 2 3\n2 3 4\n3 4 5\n# r c d\n1 5 6\n2 6 7\n3 7 8\n', ['r | a | b', 'r | c | d']), ('# xi, F\n' + a + '# d, G\n' + b, ['xi | F', 'd | G']),
+                           ('#! FIELDS a b\n' + a + '#! FIELDS c d\n' + b, ['a | b', 'c | d']), ('# PMF: xi F\n' + a + '# PMF of the mutant: xi F\n' + b, ['xi | F', 'xi | F']),
+                           ('# time rmsd\n' + a + '# angle energy\n' + far, ['time | rmsd', 'angle | energy']), ('# time rmsd\n' + a + '\n\n# angle energy\n' + far.replace('0 3', '10 3'), ['time | rmsd', 'angle | energy']),
+                           (xy + '# wild type\n' + a + '# double mutant\n' + b, ['x (Å) | y (kcal/mol) [wild type]', 'x (Å) | y (kcal/mol) [double mutant]']), ('# x y\n' + a + '# double mutant\n' + b, ['x | y', 'x | y [double mutant]']),
+                           ('# wild type\n' + a + '# double mutant\n' + b, ['Column 1 | Column 2 [wild type]', 'Column 1 | Column 2 [double mutant]']), (xy + '# WT\n' + a + '# H7R\n1 0.0\n2 7.0\n', ['x (Å) | y (kcal/mol) [WT]', 'x (Å) | y (kcal/mol) [H7R]']),
+                           (xy + '# wild type, replica 1\n' + a + '# mutant, replica 1\n' + b, ['x (Å) | y (kcal/mol) [wild type, replica 1]', 'x (Å) | y (kcal/mol) [mutant, replica 1]']),
+                           (xy + '# WT PMF (kcal/mol)\n' + a + '# H7R PMF (kcal/mol)\n' + b, ['x (Å) | y (kcal/mol) [WT PMF (kcal/mol)]', 'x (Å) | y (kcal/mol) [H7R PMF (kcal/mol)]']),
+                           (xy + '# temperature 300 (K)\n' + a + '# temperature 310 (K)\n' + b, ['x (Å) | y (kcal/mol) [temperature 300 (K)]', 'x (Å) | y (kcal/mol) [temperature 310 (K)]']),
+                           ('# WT, 300 K\n' + xy + a + '# H7R, 300 K\n' + xy + b, ['x (Å) | y (kcal/mol) [WT, 300 K]', 'x (Å) | y (kcal/mol) [H7R, 300 K]']),
+                           ('x (Å),y (kcal/mol)\n# WT, replica 1\n' + cells(a) + '# H7R, replica 1\n' + cells(b), ['x (Å) | y (kcal/mol) [WT, replica 1]', 'x (Å) | y (kcal/mol) [H7R, replica 1]']),
+                           ('x (Å),y (kcal/mol)\n' + cells(a) + '# H7R\n' + cells(b), ['x (Å) | y (kcal/mol)', 'x (Å) | y (kcal/mol) [H7R]']), ('# barrier: 18.2 kcal/mol\n' + a, ['Column 1 | Column 2']),
+                           ('# time rmsd\n' + a + '# restarted here\n3 1.0\n4 2.0\n5 3.0\n', ['time | rmsd']), ('# time rmsd\n0 1\n5 2\n10 2\n# restarted here\n9 2\n14 4\n19 5\n', ['time | rmsd'])):
+            with self.subTest(text):
+                t = qp.read_table(self.put('a.dat', text))
+                self.assertEqual([' | '.join(c.title for c in x.columns) + ' [%s]' % x.label * bool(x.label) for x in [t] + t.more], want)
+
+    def test_where_a_table_begins(self):
+        """Names of columns end the table above them, with or without a gap, and before or after what the table is about."""
+        a, b = '1,0.0\n2,5.0\n3,1.0\n', '1,0.0\n2,7.0\n3,-1.0\n'
+        blanks = lambda x: x.replace(',', ' ')
+        for text, want in (('x (Å),y\n' + a + 'T (K),ΔG (kJ/mol)\n' + b, [('', 2, 'x (Å) | y'), ('', 6, 'T (K) | ΔG (kJ/mol)')]), ('x y\n' + blanks(a) + 'T (K) d(C-O)_ang\n' + blanks(b), [('', 2, 'x | y'), ('', 6, 'T (K) | d(C-O) (Å)')]),
+                           ('x,y\n# WT\n' + a + '\nx,y\n# H7R\n' + b, [('WT', 3, 'x | y'), ('H7R', 9, 'x | y')]), ('# WT\nx,y\n' + a + '# H7R\nx,y\n' + b, [('WT', 3, 'x | y'), ('H7R', 8, 'x | y')]),
+                           ('x,y\n# set 1\n' + a + 'frame,Rg (nm)\n# set 1\n' + b, [('', 3, 'x | y'), ('', 8, 'frame | Rg (nm)')]), ('T,ΔG\n(K),(kJ/mol)\n' + a + 'r,E\n(Å),(eV)\n' + b, [('', 3, 'T (K) | ΔG (kJ/mol)'), ('', 8, 'r (Å) | E (eV)')]),
+                           ('x,y\n' + a + 'x,y\n4,2.0\n5,3.0\n6,3.5\n', [('', 2, 'x | y')]), ('x,y\n' + a + 'n/a,n/a\n4,2.0\n', [('', 2, 'x | y')]), ('State,G\nR,0\nTS,failed\nP,-3\n', [('', 2, 'State | G')]),
+                           ('# WT\n# x  y\n' + blanks(a) + '\n# H7R\n' + blanks(b), [('WT', 3, 'x | y'), ('H7R', 8, 'x | y')]), ('# made-up numbers\n# wild-type enzyme in water\n# x (Å)  y\n' + blanks(a) + '# H7R enzyme in water\n' + blanks(b), [('wild-type enzyme in water', 4, 'x (Å) | y'), ('H7R enzyme in water', 8, 'x (Å) | y')]),
+                           ('# xi, dihedral (deg)\n' + a.replace(',', ';') + '# window, rmsd\n# s1: ring opening\n' + b.replace(',', ';'), [('', 2, 'xi | dihedral (°)'), ('', 7, 'window | rmsd')]),
+                           ('# after 10 ns\n# frame  PMF (kcal/mol)\n' + blanks(a) + '# chain A\n# residue  rmsd\n' + blanks(b), [('', 3, 'frame | PMF (kcal/mol)'), ('', 8, 'residue | rmsd')]),
+                           ('# r (nm), RMSD (nm)\n# after 10 ns\n' + blanks(a) + '# after 10 ns\n# angle (deg), rmsd\n' + blanks(b), [('', 3, 'r (nm) | RMSD (nm)'), ('', 8, 'angle (°) | rmsd')]),
+                           ('# x | d1\n# s1: ring opening\n' + a.replace(',', ' | '), [('', 3, 'x | d1')]), ('# x  count\n# set 1\n' + a, [('', 3, 'x | count')]), ('# window, d2\n# wild-type enzyme in water\n' + a.replace(',', ' | '), [('', 3, 'window | d2')]),
+                           ('# window | g(r)\n# holo\n' + a.replace(',', '\t'), [('', 3, 'window | g(r)')]), ('# x  y\n# WT\n# 20 ps per window\n' + a + '# H7R\n# 50 ps per window\n' + b, [('WT, 20 ps per window', 4, 'x | y'), ('H7R, 50 ps per window', 9, 'x | y')]),
+                           ('# window 1\n# xi  F\n' + blanks(a) + '# window 2\n# xi  F\n3 1.0\n4 2.0\n5 0.5\n', [('window 1', 3, 'xi | F'), ('window 2', 8, 'xi | F')]),
+                           ('# window, d2\n# replica 1\n' + a.replace(',', ' | ') + '\n# residue, rmsd\n' + b.replace(',', ' | '), [('', 3, 'window | d2'), ('', 8, 'residue | rmsd')]),
+                           ('# T_(K)  E_eV\n' + blanks(a) + '# frame  rmsd\n' + blanks(b), [('', 2, 'T (K) | E (eV)'), ('', 6, 'frame | rmsd')]), ('# t (ps)  MSD (Å²)\n' + blanks(a) + '# y direction\n' + blanks(b), [('', 2, 't (ps) | MSD (Å²)'), ('y direction', 6, 't (ps) | MSD (Å²)')]),
+                           ('# time rmsd\n# native state\n' + blanks(a), [('', 3, 'time | rmsd')]),
+                           ('# high pressure\n# n  order\n' + blanks(a) + '#\n# low pressure\n2 5.0\n3 1.0\n4 0.0\n5 0.0\n6 3.0\n', [('high pressure', 3, 'n | order'), ('low pressure', 8, 'n | order')]),
+                           ('# n  v\n# open state\n' + blanks(a), [('', 3, 'n | v')]), ('# coordinate, hbonds\n# high pressure\n' + blanks(a), [('', 3, 'coordinate | hbonds')]),
+                           ('xi (Ang),F (kcal/mol),±\n1,2,.1\n2,3,.1\n3,4,.1\nr,g(r)\n1,2\n2,3\n3,4\n4,5\n5,6\n6,7\n', [('', 2, 'xi (Å) | F (kcal/mol) | ±'), ('', 6, 'r | g(r)')]),
+                           (';;\nR;0;1\n# TS\nP;-3;2\n', [('', 2, 'Column 1 | Column 2 | Column 3')])):
+            with self.subTest(text):
+                t = qp.read_table(self.put('a.dat', text))
+                self.assertEqual([(x.label, x.at[0], ' | '.join(c.title for c in x.columns)) for x in sorted([t] + t.more, key=lambda x: x.at[0])], want)
+
+    def test_sets_divided_by_blank_lines(self):
+        """gnuplot calls them data sets: the first column begins anew, and nothing says what is new. What goes on, or is a line of a map, stays together."""
+        a, b, see = '1 0.0\n2 5.0\n3 1.0\n', '1 0.0\n2 7.0\n3 -1.0\n', lambda t: [(x.label, x.at[0], len(x.at), [c.title for c in x.columns]) for x in [t] + t.more]
+        for text, want in ((a + '\n\n' + b, [('set 1', 1, 3, ['Column 1', 'Column 2']), ('set 2', 6, 3, ['Column 1', 'Column 2'])]), ('# x (Å)  y\n' + a + '\n' + b + '\n' + a, [('set 1', 2, 3, ['x (Å)', 'y']), ('set 2', 6, 3, ['x (Å)', 'y']), ('set 3', 10, 3, ['x (Å)', 'y'])]),
+                           (('x,y\n' + a + '\n' + b).replace(' ', ','), [('set 1', 2, 3, ['x', 'y']), ('set 2', 6, 3, ['x', 'y'])]), ('# x y\n# WT\n' + a + '\n' + b + '# H7R\n' + a, [('WT, set 1', 3, 3, ['x', 'y']), ('WT, set 2', 7, 3, ['x', 'y']), ('H7R', 11, 3, ['x', 'y'])]),
+                           (a + '\n4 2.0\n5 3.0\n6 1.0\n', [('', 1, 6, ['Column 1', 'Column 2'])]), (a + b, [('', 1, 6, ['Column 1', 'Column 2'])]), ('R 0.0\nTS 5.0\n\nR2 0.0\nTS2 7.0\n', [('', 1, 4, ['Column 1', 'Column 2'])]),
+                           ('\n'.join(''.join('%d %d %d\n' % (x, y, x * y) for y in range(4)) for x in range(4)), [('', 1, 16, ['Column 1', 'Column 2', 'Column 3'])]), ('\n'.join(''.join('%d %d %d\n' % (x, y, x * y) for x in range(4)) for y in range(4)), [('', 1, 16, ['Column 1', 'Column 2', 'Column 3'])]),
+                           ('x,y\n1,2\n2,4\n3,5\n\nDate: 2020-01-01 12:30 5\n', [('', 2, 4, ['x', 'y'])]), ('#! FIELDS time d1\n' + a + '#! FIELDS time d1\n' + b, [('set 1', 2, 3, ['time', 'd1']), ('set 2', 6, 3, ['time', 'd1'])])):
+            with self.subTest(text):
+                self.assertEqual(see(qp.read_table(self.put('a.dat', text))), want)
+
+    def test_comments_between_rows(self):
+        """They divide nothing as long as the columns go on."""
+        grid = ''.join('# y = %d\n' % y + ''.join('%d %d %d\n' % (x, y, x * y) for x in range(5)) for y in range(5))
+        for text, want in (('#! FIELDS time d1\n0 1.0\n1 1.1\n#! FIELDS time d1\n1 1.1\n2 1.3\n', [0., 1., 1., 2.]), ('#! FIELDS time d1\n0 1.0\n1 1.1\n#! FIELDS time d1\n0 1.1\n1 1.3\n', [0., 1., 0., 1.]),
+                           ('# a b c\n1 2 3\n2 3 4\n# the third is missing\n3 4\n# and on it goes\n4 5 6\n', [1., 2., 3., 4.]), ('x,y\n1,2\n# 2,9 was a mistake\n3,4\n', [1., 3.]),
+                           ('#1,2\n#2,3\n#3,4\n', [1., 2., 3.]), (grid, [0., 1., 2., 3., 4.] * 5)):
+            with self.subTest(text):
+                t = qp.read_table(self.put('a.dat', text))
+                self.assertEqual((t.columns[0].values or [float(x[1:]) for x in t.columns[0].cells], t.more, t.notes), (want, [], []))
+
+    def test_headings_in_comments(self):
+        """They need not be divided like the rows, and may begin with what the table shows."""
+        for line_, want in (('# CV (A), PMF (kcal/mol)', ('', 'CV (Å)', 'PMF (kcal/mol)')), ('# CV (A) PMF (kcal/mol)', ('', 'CV (Å)', 'PMF (kcal/mol)')), ('# CV (A)\tPMF (kcal/mol)', ('', 'CV (Å)', 'PMF (kcal/mol)')),
+                            ('# C2-O6 | F', ('', 'C2-O6', 'F')), ('# PMF: tail angle | F kcal/mol (open end = 0, smoothed 5 deg)', ('PMF', 'tail angle', 'F (kcal/mol)')), ('# PMF: xi F', ('PMF', 'xi', 'F')),
+                            ('# columns: xi F', ('', 'xi', 'F')), ('# d(O1 - H1) A | F, kcal/mol', ('', 'd(O1 - H1) (Å)', 'F (kcal/mol)')), ('# CV (Å) PMF (kcal/mol)\n# wild type', ('', 'CV (Å)', 'PMF (kcal/mol)')),
+                            ('# result: 1.46 A = 0, TS 2.84 A +32.57', ('', 'Column 1', 'Column 2'))):
+            with self.subTest(line_):
+                t = qp.read_table(self.put('a.dat', line_ + '\n1.0 0.0\n1.5 2.0\n2.0 1.0\n'))
+                self.assertEqual((t.title, *(c.title for c in t.columns)), want)
+
     def test_names_and_units(self):
-        for text, want in (('ΔG (kcal/mol)', ('ΔG', 'kcal/mol')), ('dG_kcal_mol', ('ΔG', 'kcal/mol')), ('E [a.u.]', ('E', 'hartree')), ('d(C–H) (A)', ('d(C–H)', 'Å')), ('time_ns', ('time', 'ns')),
+        for text, want in (('bond (A)', ('bond', 'Å')), ('separation [A]', ('separation', 'Å')), ('RC (A)', ('RC', 'Å')), ('z (A)', ('z', 'Å')), ('Current (A)', ('Current (A)', '')), ('Chain (A)', ('Chain (A)', '')), ('charge (e)', ('charge', 'e')), ('q [e]', ('q', 'e')), ('entropy (e)', ('entropy (e)', '')),
+                           ('ΔG (kcal/mol)', ('ΔG', 'kcal/mol')), ('dG_kcal_mol', ('ΔG', 'kcal/mol')), ('E [a.u.]', ('E', 'hartree')), ('d(C–H) (A)', ('d(C–H)', 'Å')), ('time_ns', ('time', 'ns')),
                            ('k (s-1)', ('k', 's⁻¹')), ('kcat/Km (M^-1 s^-1)', ('kcat/Km', 'M⁻¹ s⁻¹')), ('k / 10^-3 s-1', ('k', '10⁻³ s⁻¹')), ('ΔG (298 K)', ('ΔG (298 K)', '')), ('Protein (A)', ('Protein (A)', '')),
                            ('DLPNO-CCSD(T)', ('DLPNO-CCSD(T)', '')), ('ΔE (B3LYP)', ('ΔE (B3LYP)', '')), ('Yield, %', ('Yield', '%')), ('reaction_coordinate', ('reaction coordinate', '')), ('k_cat', ('k_cat', '')),
                            ('ddG (kJ/mol)', ('ΔΔG', 'kJ/mol')), ('Dipole (D)', ('Dipole', 'D')), ('Force (kcal mol-1 A-1)', ('Force', 'kcal mol⁻¹ Å⁻¹')), ('Distance', ('Distance', '')), ('Delta G (kJ/mol)', ('ΔG', 'kJ/mol')),
-                           ('dEhyd', ('dEhyd', '')), ('Angle (deg)', ('Angle', '°')), ('Area (nm2)', ('Area', 'nm²')), ('', ('', ''))):
+                           ('dEhyd', ('dEhyd', '')), ('Angle (deg)', ('Angle', '°')), ('F kcal/mol (first state = 0, smoothed)', ('F', 'kcal/mol')), ('ΔG (kcal/mol) (298 K)', ('ΔG (298 K)', 'kcal/mol')), ('d(O1 - H1) A', ('d(O1 - H1)', 'Å')), ('<C2-O6> Å', ('<C2-O6>', 'Å')),
+                           ('RMSD A', ('RMSD A', '')), ('kcat (WT) s-1', ('kcat (WT)', 's⁻¹')), ('F half2 (smoothed)', ('F half2 (smoothed)', '')), ('Protein (1) A', ('Protein (1) A', '')), ('G (gas) (R = 0)', ('G (gas) (R = 0)', '')), ('F first 5 ps (smoothed)', ('F first 5 ps (smoothed)', '')), ('F first 5 ps', ('F first 5 ps', '')), ('run 2 (kcal/mol)', ('run 2', 'kcal/mol')), ('run 2 / kcal mol-1', ('run 2', 'kcal/mol')),
+                           ('tail_deg', ('tail', '°')), ('C2-C3-C4-C5 deg', ('C2-C3-C4-C5', '°')), ('C2-O6 A', ('C2-O6', 'Å')), ('Mg–O3 (A)', ('Mg–O3', 'Å')), ('Protein-Ligand A', ('Protein-Ligand A', '')), ('X-ray (A)', ('X-ray (A)', '')), ('Area (nm2)', ('Area', 'nm²')), ('', ('', ''))):
             self.assertEqual(qp.name_and_unit(text), want)
 
     def test_what_is_no_table(self):
@@ -3264,8 +3407,13 @@ class Tables(WithTables):
             with self.assertRaises(qp.InputError) as e:
                 qp.read_table(self.put(name, text))
             self.assertEqual(str(e.exception), why)
-        t = qp.read_table(self.put('two.csv', 'State,G\nR,0\nTS,17.5\n\nVariant,k\nWT,3.2\n'))
-        self.assertEqual((t.columns[0].cells, t.notes), (['R', 'TS'], ['two.csv holds another table from line 5 on, which was not read.']))
+        for text in ('# where H9 is\n w01 C2-O6 1.40:  0 / 100 / 0\n w02 C2-O6 1.50:  2 / 98 / 0\n', 'E = 1.0 kcal\nE = 2.0 kcal\nE = 3.0 kcal\n'):          # numbers between words
+            with self.assertRaises(qp.InputError):
+                qp.read_table(self.put('g.txt', text))
+        t = qp.read_table(self.put('h.txt', '# a report\n 12 of 55 windows\nWHAM 785 steps, volume 2.84 sr (cone 2.68)\nstandard 3.1 mol\n\n window   d0  k\n w01  3.50  10\n w02  3.75  10\n w03  4.00  10\n'))
+        self.assertEqual(([c.name for c in t.columns], t.at, t.more), (['window', 'd0', 'k'], [7, 8, 9], []))
+        t = qp.read_table(self.put('two.xvg', '@ xaxis label "x"\n1 2\n2 3\n&\n1 4\n2 5\n&\n'))
+        self.assertEqual((t.columns[1].values, t.notes), ([2., 3.], ['two.xvg holds another table from line 4 on, which was not read.']))
         t = qp.read_table(self.put('gap.csv', 'State,G\nPath A,\nR,0\n\nTS,17.5\nP,\n'))
         self.assertEqual((t.columns[0].cells, t.at), (['Path A', 'R', 'TS', 'P'], [2, 3, 5, 6]))
 
@@ -3396,6 +3544,9 @@ class TablesOfStates(WithTables):
         again = qp.load(self.at('out', 'paper.json'))
         self.assertEqual((self.rows(again), again.sets[0].states[1].dE.sources, again.left), (self.rows(p), [(f, 3, 'TS1,17.4')], []))
         self.assertEqual(qp.compose(again).html(), qp.compose(p).html())
+        q = qp.load(self.put('two.xvg', self.PATH.replace(',', ' ').replace('State G', '# State G') + '&\nR 0\nTS 5\n'))          # what was said about the table is said again
+        self.assertEqual([x for x in q.sets[0].checks if 'another table' in x], ['two.xvg holds another table from line 7 on, which was not read.'])
+        self.assertEqual(qp.compose(qp.load(dict(json.loads(qp.as_input(q, '.')), folder=self.dir))).html(), qp.compose(q).html())
         states = spec['sets'][0]['states']
         states[1]['label'] = 'TS'
         spec['sets'][0]['states'] = [states[k] for k in (0, 1, 4)]
@@ -3571,6 +3722,9 @@ class TablesOfValues(WithTables):
         self.assertIn('Figure 1 shows free energy against distance for three values from 1 to 3 Å.', words)
         self.assertIn('Maxima and minima of free energy.', words)
         self.assertEqual(tables[0][0], ['', 'Distance (Å)', 'Free Energy (kcal/mol)'])
+        d, words, tables = self.paper('# xi1 = d(O2-H9) - d(H9-O) | F (kcal/mol) | err = |half1 - half2| / 2\n-1.0 0.0 0.1\n0.0 9.0 0.3\n1.0 -2.0 0.2\n')          # what a name stands for is said once
+        self.assertEqual((d.p.tables[0].name, d.p.tables[0].x.title, [(y.name, y.errors) for y in d.p.tables[0].ys]), ('F against xi1', 'xi1 = d(O2-H9) - d(H9-O)', [('F', [.1, .3, .2])]))
+        self.assertIn('The maximum at xi1 = 0.0 lies 9.0 kcal/mol above the first point at xi1 = −1.0', words)
         words = self.paper('Variant,Rate (s-1),Yield (%)\nWT,2,80\nH7R,1,40\n')[1]
         self.assertIn('Figure 1 and Table 1 show rate and yield by variant. The highest rate is 2 s⁻¹, for WT, and the lowest 1 s⁻¹, for H7R. The highest yield is 80%, for WT', words)
 
@@ -3685,6 +3839,16 @@ class TablesInTheInput(WithTables):
         self.assertIn('Results\nDrift\nFigure 1 shows Backbone against time', text)
         self.assertIn('Length against time\nFigure 2 shows length against time for Rg and RMSD, three values each.', text)
 
+    def test_columns_by_their_number(self):
+        """A heading may be a number too. "2" is the heading if there is one, 2 is the place."""
+        self.put('t.csv', 't,1,2\n0.5,10,300\n1.0,20,310\n1.5,15,320\n')
+        for x, y, want in ((1, 2, ('t', '1')), ('1', '2', ('1', '2')), (1, '2', ('t', '2')), ('t', '3', ('t', '2'))):
+            t = qp.load({'folder': self.dir, 'tables': [{'file': 't.csv', 'x': x, 'y': y}]}).tables[0]
+            self.assertEqual((t.x.head, t.ys[0].head), want)
+        self.put('u.csv', '# %,%,1\nWT,10,300\nH7R,20,310\n')
+        p = qp.load(self.at('u.csv'))
+        self.assertEqual(qp.compose(qp.load(dict(json.loads(qp.as_input(p, '.')), folder=self.dir))).html(), qp.compose(p).html())
+
     def test_mistakes_in_the_input(self):
         self.put('a.csv', self.WT)
         for d, why in (({'file': 'a.csv', 'x': 'xi'}, 'a.csv has no column "xi". It has "CV (Å)", "PMF (kcal/mol)" and "err".'), ({'file': 'b.csv'}, 'No file matches "b.csv".'),
@@ -3769,6 +3933,107 @@ class TablesInTheInput(WithTables):
             self.put('sub/%s/pmf.csv' % name, self.WT)
         self.assertEqual([y.name for y in qp.load(self.at('sub')).tables[0].ys], ['H7R', 'WT'])
         self.assertEqual([y.name for y in qp.load({'folder': self.dir, 'tables': [{'file': 'pmf_*.csv'}]}).tables[0].ys], ['H7R', 'WT'])
+
+    def test_several_tables_in_one_file(self):
+        """Every curve gets a figure of its own. 'pmf.txt#20' is the table that line 20 belongs to."""
+        self.put('pmf.txt', Tables.REPORT)
+        see = lambda p: ([(t.name, t.ys[0].num(0).src.line) for t in p.tables], [os.path.basename(f) for f in p.idle])
+        p = qp.load(self.at('pmf.txt'))
+        self.assertEqual(see(p), ([('s1 PMF', 9), ('s2 PMF', 20)], ['pmf.txt#4', 'pmf.txt#16']))
+        self.assertIn('Tables that were not used: pmf.txt#4 and pmf.txt#16. Name them in "files" to see them.', qp.report(p))
+        d = qp.compose(p)
+        self.assertIn('s2 PMF\nFigure 2 shows', d.text())
+        self.assertEqual([r[1:3] for r in [b for b in d.blocks if b[0] == 'tab'][-1][4]], [['pmf.txt', '9–13'], ['pmf.txt', '20–23']])
+        spec = json.loads(qp.as_input(p, '.'))
+        self.assertEqual([t['file'] for t in spec['tables']], ['pmf.txt', 'pmf.txt#20'])
+        again = qp.load(dict(spec, folder=self.dir))
+        self.assertEqual((qp.compose(again).html(), again.idle), (d.html(), p.idle))
+        for files, tables, want in ((['pmf.txt#20'], None, ([('s2 PMF', 20)], ['pmf.txt', 'pmf.txt#4', 'pmf.txt#16'])), (None, [{'file': 'pmf.txt#19'}], ([('s2 PMF', 20)], ['pmf.txt', 'pmf.txt#4', 'pmf.txt#16'])),
+                                    (['pmf.txt#4'], [{'file': 'pmf.txt'}], ([('s1 PMF', 9), ('target, <xi>, and C-H by s1 window', 4)], ['pmf.txt#16', 'pmf.txt#20']))):
+            with self.subTest((files, tables)):
+                self.assertEqual(see(qp.load({'folder': self.dir, **{k: v for k, v in (('files', files), ('tables', tables)) if v}})), want)
+        p = qp.load({'folder': self.dir, 'tables': [{'file': {'step 1': 'pmf.txt', 'step 2': 'pmf.txt#20'}, 'y': 'F'}]})
+        self.assertEqual([[(y.name, y.values[1]) for y in t.ys] for t in p.tables], [[('step 1', 4.1), ('step 2', 6.4)]])
+        self.assertEqual(json.loads(qp.as_input(p, '.'))['tables'][0]['file'], {'step 1': 'pmf.txt', 'step 2': 'pmf.txt#20'})
+        self.assertEqual(self.error({'folder': self.dir, 'tables': [{'file': 'pmf.txt#99'}]}), 'pmf.txt has no table at line 99.')
+        self.assertEqual(self.error({'folder': self.dir, 'files': ['pmf.txt#99']}), 'pmf.txt has no table at line 99.')
+
+    def test_more_figures_than_a_folder_gives(self):
+        """Twelve are drawn. The others are named with their line, so that each can be added."""
+        for k in range(11):
+            self.put('a%02d.csv' % k, 'x%d,y%d\n1,2\n2,5\n3,%d\n' % (k, k, k))
+        self.put('z.csv', '# x (Å)  p (atm)\n1 0.0\n2 5.0\n3 1.0\n# t (ns)  q (K)\n1 0.0\n2 7.0\n3 1.0\n# v (V)  w (Pa)\n1 0.0\n2 9.0\n3 1.0\n')
+        p = qp.load(self.dir)
+        self.assertEqual(([t.name for t in p.tables][10:], [os.path.basename(f) for f in p.idle]), (['y10 against x10', 'p against x'], ['z.csv#6', 'z.csv#10']))
+        spec = json.loads(qp.as_input(p, '.'))
+        p = qp.load(dict(spec, folder=self.dir, files=['z.csv#10']))
+        self.assertEqual(([t.name for t in p.tables][11:], [os.path.basename(f) for f in p.idle]), (['p against x', 'w against v'], ['z.csv#6']))
+
+    def test_the_same_tables_of_several_files(self):
+        """What belongs together has the same name."""
+        self.put('wt/pmf.txt', Tables.REPORT)
+        self.put('h7r/pmf.txt', Tables.REPORT.replace(' 9.10 ', ' 11.10 '))
+        p = qp.load({'files': [self.at('wt/pmf.txt'), self.at('h7r/pmf.txt')], 'y': 'F'})
+        self.assertEqual([(t.name, [(y.name, max(y.values)) for y in t.ys]) for t in p.tables], [('s1 PMF', [('wt', 9.1), ('h7r', 11.1)]), ('s2 PMF', [('wt', 6.4), ('h7r', 6.4)])])
+        d, spec = qp.compose(p), json.loads(qp.as_input(p, '.'))
+        self.assertEqual([t['file'] for t in spec['tables']], [{'wt': 'wt/pmf.txt', 'h7r': 'h7r/pmf.txt'}, {'wt': 'wt/pmf.txt#20', 'h7r': 'h7r/pmf.txt#20'}])
+        self.assertEqual(qp.compose(qp.load(dict(spec, folder=self.dir))).html(), d.html())
+
+    def test_sections_of_one_file_share_a_figure(self):
+        self.put('a.dat', '# x (Å)  y (kcal/mol)\n# wild type\n1 0.0\n2 5.0\n3 1.0\n\n# mutant\n1 0.0\n2 7.0\n3 -1.0\n')
+        p = qp.load(self.at('a.dat'))
+        self.assertEqual([(t.name, [y.name for y in t.ys]) for t in p.tables], [('y against x', ['wild type', 'mutant'])])
+        spec = json.loads(qp.as_input(p, '.'))
+        self.assertEqual(spec['tables'][0]['file'], {'wild type': 'a.dat', 'mutant': 'a.dat#8'})
+        self.assertEqual(qp.compose(qp.load(dict(spec, folder=self.dir))).html(), qp.compose(p).html())
+
+    def test_a_short_section_shares_the_figure(self):
+        """The same columns under another label in the same file belong together, wherever the values end. From two files that is a guess."""
+        long_, short = ''.join('%d %d.0\n' % (x, x * x) for x in range(1, 9)), '1 1.0\n2 7.0\n'
+        self.put('a.dat', '# x (Å)  y (kcal/mol)\n# WT\n' + long_ + '# H7R\n' + short)
+        p = qp.load(self.at('a.dat'))
+        self.assertEqual([(t.name, [(y.name, y.rows) for y in t.ys]) for t in p.tables], [('y against x', [('WT', list(range(8))), ('H7R', [0, 1])])])
+        self.put('b/wt.csv', 'x (Å),y (kcal/mol)\n' + long_.replace(' ', ','))
+        self.put('b/h7r.csv', 'x (Å),y (kcal/mol)\n' + short.replace(' ', ','))
+        self.assertEqual([[y.name for y in t.ys] for t in qp.load(self.at('b')).tables], [['y'], ['y']])
+
+    def test_sets_divided_by_blank_lines(self):
+        self.put('scan.dat', '1 0.0\n2 5.0\n3 1.0\n\n\n1 0.0\n2 7.0\n3 -1.0\n')
+        p = qp.load(self.at('scan.dat'))
+        self.assertEqual([(t.kind, t.name, [y.name for y in t.ys]) for t in p.tables], [('line', 'scan', ['set 1', 'set 2'])])
+        spec = json.loads(qp.as_input(p, '.'))
+        self.assertEqual(spec['tables'][0]['file'], {'set 1': 'scan.dat', 'set 2': 'scan.dat#6'})
+        self.assertEqual(qp.compose(qp.load(dict(spec, folder=self.dir))).html(), qp.compose(p).html())
+
+    def test_figures_with_the_same_name(self):
+        """A reader must see which is which."""
+        wt, h7r = 'x (Å),y (kcal/mol)\n1,0\n2,4\n3,9\n4,16\n5,3\n6,1\n', 'x (Å),y (kcal/mol)\n1,0\n2,7\n'
+        self.put('wt.csv', wt)
+        self.put('h7r.csv', h7r)
+        p = qp.load(self.dir)
+        self.assertEqual([t.name for t in p.tables], ['y against x, h7r', 'y against x, wt'])
+        self.assertIn('Figure 2. y against x, wt.', qp.compose(p).text())
+        again = qp.load(dict(json.loads(qp.as_input(p, '.')), folder=self.dir))
+        self.assertEqual(qp.compose(again).html(), qp.compose(p).html())
+        p = qp.load({'folder': self.dir, 'tables': [{'file': 'wt.csv'}, {'file': 'h7r.csv'}, {'name': 'y against x', 'file': 'h7r.csv'}]})
+        self.assertEqual([t.name for t in p.tables], ['y against x, wt', 'y against x, h7r', 'y against x'])          # what somebody wrote stays
+        p = qp.load({'tables': [{'columns': {'x': [1, 2, 3], 'y': [k, 5, 6]}} for k in (1, 2)]})
+        self.assertEqual([t.name for t in p.tables], ['y against x, set 1', 'y against x, set 2'])
+        self.put('c/a.dat', '# x  y1  y2\n# WT\n1 0 1\n2 7 6\n3 1 1\n# H7R\n1 0 1\n2 9 8\n3 1 1\n')
+        self.assertEqual([t.name for t in qp.load(self.at('c/a.dat')).tables], ['y1 and y2 against x, WT', 'y1 and y2 against x, H7R'])
+
+    def test_two_tables_of_states_in_one_file(self):
+        path = 'State,G (kcal/mol)\nR,0.0\nTS,%s\nP,-3.0\n'
+        self.put('e.csv', path % '17.5' + '\n' + path % '21.0' + '\nVariant,k (s-1)\nWT,3.2\nH7R,1.0\n')
+        p = qp.load(self.at('e.csv'))
+        self.assertEqual(([[(s.label, s.rows['G']) for s in g.states][1] for g in p.sets], [t.name for t in p.tables], p.left, p.idle),
+                         ([('TS', self.at('e.csv#3')), ('TS', self.at('e.csv#8'))], ['k by variant'], [], []))
+        spec = json.loads(qp.as_input(p, '.'))
+        again = qp.load(dict(spec, folder=self.dir))
+        self.assertEqual((qp.compose(again).html(), again.left, again.idle), (qp.compose(p).html(), [], []))
+        del spec['tables'], spec['sets'][0]
+        again = qp.load(dict(spec, folder=self.dir))
+        self.assertEqual(([s.G for g in again.sets for s in g.states] and len(again.sets), [l.file for l in again.left], [os.path.basename(f) for f in again.idle]), (1, [], ['e.csv', 'e.csv#12']))
 
     def test_what_curves_have_in_common(self):
         """The quantity of several curves stands in the text and above the table as it does at the axis, also one that was typed in."""
@@ -4112,6 +4377,17 @@ class Maps(WithTables):
         t = self.one(self.surface(turn, range(-180, 180, 10), range(-180, 180, 10), 'phi (deg),psi (deg),PMF (kcal/mol)'))
         self.assertEqual([len(x) for x in (t.basins, self.one(self.surface(turn, range(-180, 180, 10), range(-180, 180, 10), 'phi,psi,PMF (kcal/mol)')).basins)], [1, 2])
 
+    def test_minima_of_the_same_depth(self):
+        """The first is the one that the others are measured against, and every pass leads to a minimum in the list."""
+        for low in ([(1, 1), (1, 7), (4, 4), (7, 1), (7, 7), (1, 4), (7, 4)], [(8, 8), (5, 5), (2, 2), (2, 8), (8, 2), (5, 1), (1, 5)]):
+            path = self.put('a.csv', 'x (Å),y (Å),PMF (kcal/mol)\n' + ''.join('%d,%d,%s\n' % (x, y, 0 if (x, y) in low else 3 + (x * y) % 3) for x in range(10) for y in range(10)))
+            p = qp.load(path)
+            basins = p.tables[0].basins
+            self.assertEqual((len(basins), basins[0][1:]), (5, (None, None)))
+            listed_ = [k for k, *_ in basins]
+            self.assertTrue(all(to in listed_[:n] for n, (_, _, to) in enumerate(basins) if n), basins)
+            self.assertRegex(qp.compose(p).text(), r'The lowest minimum, A, lies at [^.]*\. Minimum B, at [^.]*, lies 0 kcal/mol above A, and the lowest pass (between them|from there to [A-E]), at ')
+
     def test_rough_ground_has_few_minima(self):
         r = random.Random(1)
         t = self.one(self.surface(lambda x, y: self.WELLS(x, y) + r.gauss(0, .15), self.X, self.Y))
@@ -4194,6 +4470,10 @@ class Maps(WithTables):
                 self.assertIn('>%s</text>' % shown, d.figures[0][0].svg)
                 self.assertIn('Figure 1 shows %s ' % ('ΔG' if 'G' in typed else 'free energy'), d.text())
                 self.assertEqual(json.loads(qp.as_input(p, self.dir))['tables'][0]['axis'], typed)
+        both = self.put('both.dat', '# WT\n# x  y\n1 0.0\n2 5.0\n3 1.0\n# H7R\n# x  y\n1 0.0\n2 7.0\n3 -1.0\n')          # one figure for two parts of a file
+        p = qp.load(both, axis='Free energy (kJ/mol)')
+        self.assertEqual([(t.axis, len(t.ys)) for t in p.tables], [('Free energy', 2)])
+        self.assertEqual(json.loads(qp.as_input(p, self.dir))['tables'][0]['axis'], 'Free energy (kJ/mol)')
 
     def test_the_title_of_several_figures(self):
         self.put('a.csv', 'CV (Å),Wild type (kcal/mol),Mutant (kcal/mol)\n1,0,0\n2,8,9\n3,1,2\n')
@@ -4882,6 +5162,17 @@ class Interface(Reaction, WithTables):
         self.assertNotIn('files', got['spec'])
         got = self.ask('/api/paper', {'spec': dict(got['spec'], files=['e.csv'])})[1]
         self.assertEqual(([g['at'] for g in got['sets']], len(got['spec']['sets']), got['spec']['sets'][0]['states'][-1]['unused'], len(got['tables']), got['idle']), ([0, 1], 2, True, 1, []))
+
+    def test_several_tables_in_one_file(self):
+        self.put('pmf.txt', Tables.REPORT)
+        got = self.ask('/api/paper', {'spec': {'folder': self.dir, 'files': ['pmf.txt']}})[1]
+        self.assertEqual(([(t['name'], t['curves'][0]['files']) for t in got['tables']], got['idle']), ([('s1 PMF', ['pmf.txt']), ('s2 PMF', ['pmf.txt#20'])], ['pmf.txt#4', 'pmf.txt#16']))
+        got['spec']['tables'][1]['unused'] = True
+        got = self.ask('/api/paper', {'spec': dict(got['spec'], files=['pmf.txt#16'])})[1]
+        self.assertEqual(([(t['at'], t['name']) for t in got['tables']], got['idle']), ([(0, 's1 PMF'), (2, 'target, <xi>, and C-H by s2 window')], ['pmf.txt#4']))
+        del got['spec']['tables'][1]['unused']
+        got = self.ask('/api/paper', {'spec': got['spec']})[1]
+        self.assertEqual([t['name'] for t in got['tables']], ['s1 PMF', 's2 PMF', 'target, <xi>, and C-H by s2 window'])
 
     def test_tables_from_another_computer(self):
         def send(batch, *names):
