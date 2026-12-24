@@ -15,7 +15,7 @@ It reads **Gaussian** (98 to 16), **ORCA** (2.6 to 6.1), **NWChem** (6 and 7), *
 Download [`qm2paper.py`](qm2paper.py) and run it with `python3 qm2paper.py` (`py qm2paper.py` on Windows), or install the command:
 
 ```bash
-pip install git+https://github.com/strawberryHunter/qm2paper
+pip install https://github.com/strawberryHunter/qm2paper/archive/refs/heads/main.zip
 ```
 
 The PDF and the PNG figures are drawn by Chrome, Edge or Chromium. Without one of them everything else is still written, and `paper.html` can be printed to a PDF from any browser (Safari prints one column instead of two).
@@ -203,16 +203,24 @@ MIT. The files in `tests/data` come from cclib and QUICK and keep their own lice
 
 양자화학 계산 결과 폴더를 넣으면 에너지 그래프, 구조 그림, 표, 계산 방법, 참고문헌이 들어간 논문(PDF, Word)이 나옵니다. 모든 숫자에 원본 파일과 줄 번호가 붙습니다.
 
+쓰려는 컴퓨터의 터미널에서 먼저 설치합니다. Windows, Mac, Linux 모두 같습니다.
+
 ```bash
-python3 qm2paper.py                  # 브라우저 화면이 열립니다. 폴더를 끌어다 놓으면 됩니다.
-python3 qm2paper.py 내_계산_폴더       # 명령줄에서 바로 만듭니다.
-python3 qm2paper.py pmf.csv          # CSV나 엑셀 파일도 됩니다. CV에 따른 PMF, 실험값 표 등
-python3 qm2paper.py input.json       # 이름, 순서, 제목을 JSON으로 정합니다.
+pip install https://github.com/strawberryHunter/qm2paper/archive/refs/heads/main.zip
 ```
+
+| 터미널에 치는 것 | 하는 일 |
+|---|---|
+| `qm2paper` | 브라우저 화면이 열립니다. 폴더나 파일을 끌어다 놓으면 됩니다. |
+| `qm2paper 내_계산_폴더` | 화면 없이 바로 만듭니다. |
+| `qm2paper pmf.csv` | CSV나 엑셀 파일도 됩니다. CV에 따른 PMF, 실험값 표 등 |
+| `qm2paper input.json` | 이름, 순서, 제목을 JSON으로 정합니다. |
+
+설치하지 않고 [`qm2paper.py`](qm2paper.py)만 받아 `python3 qm2paper.py`(Windows는 `py qm2paper.py`)로 실행해도 똑같습니다.
 
 - 결과 예시: [PDF](examples/diels-alder_paper/paper.pdf), [Word와 그림까지 전체](examples/diels-alder_paper)
 - CSV와 엑셀: CV 하나에 따른 PMF는 곡선으로, CV 두 개에 따른 PMF는 색 지도로 그리고 최소점과 그 사이의 가장 낮은 고개를 찾습니다. 변이체별 값 같은 표는 오차와 함께 그립니다. 엑셀에서 복사한 칸을 브라우저 화면에 바로 붙여넣어도 됩니다. 예시는 [examples/tables](examples/tables)에 있습니다.
-- Python 3.8 이상만 있으면 됩니다. 따로 설치할 것은 없습니다.
+- Python 3.8 이상이 있어야 합니다. PDF와 PNG 그림은 Chrome, Edge, Chromium 중 하나가 있을 때 나옵니다. 없으면 나머지만 만들어지고, `paper.html`을 브라우저에서 인쇄하면 PDF가 됩니다.
 - 계산 파일 없이 숫자만 있어도 됩니다: `{"energy": "G", "states": {"R": 0, "TS": 17.4, "P": -6.1}}`
 - 결과 폴더의 `paper.json`을 고쳐서 다시 실행하면 고친 논문이 나옵니다. 직접 고친 파일은 덮어쓰지 않습니다.
 - 쓰지 않은 파일은 이유와 함께 논문 끝에 적힙니다.
