@@ -42,6 +42,11 @@ def job(name, n=0):
     return qp.read_file(os.path.join(DATA, name + '.gz'))[n]
 
 
+def text_of(page):
+    """The text of a page, with usual spaces."""
+    return re.sub('<[^>]+>', '', page).replace('\xa0', ' ')
+
+
 class Case(unittest.TestCase):
     maxDiff = 600
 
@@ -2843,6 +2848,21 @@ class Paper(Reaction):
         self.assertIn('a &lt; b &amp; c', page)
 
 
+class Lines(unittest.TestCase):
+    """Where a line of the text may end."""
+
+    def test_a_number_stays_with_its_unit_and_its_name(self):
+        for text, want in (('The barrier is 18.8 kcal/mol at 298.15 K.', 'The barrier is 18.8~<nobr>kcal/mol</nobr> at 298.15~K.'),
+                           ('Minimum B, at CV1 = 1.5 Å and ψ = −85°, lies', 'Minimum B, at CV1~=~1.5~Å and ψ~=~−85°, lies'),
+                           ('Figure 1 and Table S2 show 12 states', 'Figure~1 and Table~S2 show 12 states'),
+                           ('2.3 ± 0.4 mg/mL (50 °C)', '2.3~±~0.4~<nobr>mg/mL</nobr> (50~°C)'),
+                           ('Values are in kcal/mol.', 'Values are in <nobr>kcal/mol.</nobr>'),
+                           ('at d(C–H) = 1.65 Å', 'at <nobr>d(C–H)</nobr>~=~1.65~Å'),
+                           ('B3LYP/6-31G(d) and R/ts.log', '<nobr>B3LYP</nobr>/<wbr><nobr>6-31G(d)</nobr> and <nobr>R</nobr>/<wbr><nobr>ts.log</nobr>')):
+            self.assertEqual(qp.prose(text).replace('\xa0', '~'), want)
+        self.assertEqual(qp.prose('\x013\x0318.8 kcal/mol\x02 above \x014\x032.5\x02 Å').replace('\xa0', '~'), '<a data-k="3">18.8~<nobr>kcal/mol</nobr></a> above <a data-k="4">2.5</a>~Å')
+
+
 PLAIN = ['docx', 'html', 'json', 'csv', 'xyz', 'svg']                # what can be written without a browser
 
 
@@ -3021,7 +3041,7 @@ class Output(Reaction):
     def test_the_reported_energy_has_its_name_in_the_text(self):
         for energy, name in (('G', 'Gibbs energy'), ('H', 'enthalpy'), ('E0', 'energy'), ('E', 'electronic energy')):
             p = qp.load({'energy': energy, 'states': {'R': 0, 'TS': 20, 'P': -4}})
-            text = re.sub('<[^>]+>', '', qp.compose(p).html())
+            text = text_of(qp.compose(p).html())
             self.assertEqual(text.count('The %s of P is 4.0 kcal/mol below that of R.' % name), 2, energy)      # abstract and results
 
     def test_references_of_a_basis_set_with_an_unknown_element(self):
@@ -3186,7 +3206,7 @@ class Tables(WithTables):
         one = xvg.replace('@ s0 legend "Chain A"\n@ s1 legend "Chain B"\n', '').replace('  0.0004', '').replace('  0.0921', '').replace('RMSD (nm)', '\\xD\\f{}G (kJ mol\\S-1\\N)')
         self.assertEqual(self.columns(one, 'one.xvg')[1], ('ΔG', 'kJ/mol', [.0005, .1101]))
         self.assertEqual(self.columns('#! FIELDS d1 file.free der_d1\n#! SET min_d1 0.1\n 0.10 12.5 -3.0\n 0.12 11.0 -2.0\n', 'fes.dat'),
-                         [('d1', '', [.1, .12]), ('file.free', '', [12.5, 11.]), ('der d1', '', [-3., -2.])])
+                         [('d1', '', [.1, .12]), ('Free energy', '', [12.5, 11.]), ('der d1', '', [-3., -2.])])
         self.assertEqual(self.columns('#Coor\t\tFree\t\t+/-\t\tProb\t\t+/-\n1.05\t0.500\t0.02\t0.10\t0.01\n1.15\t0.000\t0.03\t0.90\t0.02\n#Window\t\tFree\t\t+/-\n#0\t0.0\t0.0\n', 'pmf.dat'),
                          [('Coor', '', [1.05, 1.15]), ('Free', '', [.5, 0.]), ('+/-', '', [.02, .03]), ('Prob', '', [.1, .9]), ('+/-', '', [.01, .02])])
         self.assertEqual(self.columns('1.0 0.0\n1.5 12.3\n', 'bare.dat'), [('Column 1', '', [1., 1.5]), ('Column 2', '', [0., 12.3])])
@@ -3617,7 +3637,7 @@ class TablesInTheInput(WithTables):
     def test_mistakes_in_the_input(self):
         self.put('a.csv', self.WT)
         for d, why in (({'file': 'a.csv', 'x': 'xi'}, 'a.csv has no column "xi". It has "CV (Å)", "PMF (kcal/mol)" and "err".'), ({'file': 'b.csv'}, 'No file matches "b.csv".'),
-                       ({'x': 'CV'}, 'A table needs a "file" or "columns".'), ({'file': 'a.csv', 'plot': 'pie'}, 'A table: "plot" must be one of line, points, bars, none, not "pie".'),
+                       ({'x': 'CV'}, 'A table needs a "file" or "columns".'), ({'file': 'a.csv', 'plot': 'pie'}, 'A table: "plot" must be one of line, points, map, bars, none, not "pie".'),
                        ({'file': 'a.csv', 'Y': 'PMF'}, 'Unknown key "Y" in a table. Did you mean "y"?'), ({'file': 'a.csv', 'y': []}, 'A table: "y" must be the heading of a column or its number, or a list of these, not [].'),
                        ({'columns': {'a': [1, 2], 'b': [1]}}, 'The columns of a table must have the same length: "a" has 2 rows, "b" has 1.'), ({'columns': [1, 2]}, 'A table: "columns" must be an object like {"CV (Å)": [1.0, 1.5], "PMF (kcal/mol)": [0.0, 3.2]}, not [1, 2].')):
             with self.subTest(why):
@@ -3958,6 +3978,190 @@ class FiguresOfTables(WithTables):
                     self.draw(text)
                 except qp.InputError as e:                     # hardly any numbers
                     self.assertRegex(str(e), 'no table|no numbers')
+
+
+class Maps(WithTables):
+    """A quantity over two coordinates: a colour for every place, the minima, and the lowest passes between them."""
+
+    def surface(self, f, xs, ys, head='CV1 (Å),CV2 (Å),PMF (kcal/mol)', turned=False):
+        places = [(x, y) for y in ys for x in xs] if turned else [(x, y) for x in xs for y in ys]
+        rows = [(x, y, f(x, y)) for x, y in places]
+        return head + '\n' + ''.join('%.1f,%.1f,%.3f\n' % r for r in rows if r[2] is not None)
+
+    WELLS = staticmethod(lambda x, y: 10 * (x * x - 1) ** 2 + x + 1 + 8 * (y - x / 2) ** 2)       # minima at x = -1 and 1, a pass near 0
+    X, Y = [k / 10 for k in range(-16, 17)], [k / 10 for k in range(-12, 13)]
+
+    def one(self, text, name='fes.csv', **k):
+        p = qp.load(self.put(name, text), **k)
+        self.assertEqual((len(p.sets), len(p.tables)), (0, 1))
+        return p.tables[0]
+
+    def test_which_tables_are_maps(self):
+        for turned in (False, True):
+            t = self.one(self.surface(self.WELLS, self.X, self.Y, turned=turned))
+            self.assertEqual((t.kind, t.name, t.x.name, t.over.name, [y.name for y in t.ys]), ('map', 'PMF over CV1 and CV2', 'CV1', 'CV2', ['PMF']))
+        plumed = '#! FIELDS d1 d2 file.free der_d1 der_d2\n#! SET min_d1 0\n' + '\n'.join(''.join(' %.4f %.4f %.4f 0.1 0.2\n' % (x, y, self.WELLS(x, y)) for x in self.X) for y in self.Y)
+        t = self.one(plumed, 'fes.dat')
+        self.assertEqual((t.kind, [y.name for y in t.ys], len(t.ys[0].rows)), ('map', ['Free energy'], len(self.X) * len(self.Y)))
+        gaps = self.one(self.surface(lambda x, y: self.WELLS(x, y) if abs(y) < 1 else None, self.X, self.Y))          # what was not visited
+        self.assertEqual(gaps.kind, 'map')
+        r = random.Random(5)
+        for text, kind in (('x (Å),a (Å),b (Å)\n' + ''.join('%d,%d,%d\n' % (k, k % 5, k % 7) for k in range(60)), 'line'),                   # curves
+                           ('calc,exp,off\n' + ''.join('%.2f,%.2f,%.2f\n' % (r.random(), r.random(), r.random()) for _ in range(60)), 'points'),
+                           ('T (K),pH,rate (s-1)\n298,6,1\n298,7,2\n310,6,3\n310,7,4\n', 'points')):                                      # too few for colours
+            self.assertEqual(self.one(text).kind, kind)
+
+    def test_several_values_at_one_place_are_no_curve(self):
+        dose = lambda each: 'Dose (nM),Signal\n' + ''.join('%d,%.2f\n' % (10 * k, k + .1 * n) for k in range(1, 7) for n in range(each))
+        self.assertEqual([self.one(dose(n)).kind for n in (1, 2, 3)], ['line', 'points', 'points'])
+        rounded = 'Time (ns),RMSD (Å)\n' + ''.join('%.1f,%.2f\n' % (k / 50, 1 + math.sin(k / 90)) for k in range(2000))        # a long run, with its times cut short
+        self.assertEqual(self.one(rounded).kind, 'line')
+
+    def test_minima_and_passes(self):
+        d = qp.compose(qp.load(self.put('fes.csv', self.surface(self.WELLS, self.X, self.Y))))
+        self.assertIn('Figure 1 shows PMF over CV1 and CV2 for 825 values, from −1.6 to 1.6 Å and from −1.2 to 1.2 Å. The lowest minimum, A, lies at CV1 = −1.0 Å and CV2 = −0.5 Å. '
+                      'Minimum B, at CV1 = 1.0 Å and CV2 = 0.5 Å, lies 2.0 kcal/mol above A, and the lowest pass between them, at CV1 = 0.0 Å and CV2 = 0.0 Å, lies 11.0 kcal/mol above A.', d.text())
+        table = next(b for b in d.blocks if b[0] == 'tab')
+        self.assertEqual([qp.plain(x) for x in table[3]], ['', '', 'CV1 (Å)', 'CV2 (Å)', 'PMF (kcal/mol)'])
+        self.assertEqual([[qp.plain(x) for x in r] for r in table[4]], [['A', 'Minimum', '−1.0', '−0.5', '0.0'], ['B', 'Minimum', '1.0', '0.5', '2.0'], ['', 'Pass from B to A', '0.0', '0.0', '11.0']])
+        self.assertIn('Circles mark the minima, and diamonds the lowest passes.', d.text())
+        square = qp.compose(qp.load(self.put('sq.csv', self.surface(self.WELLS, self.X, self.X))))
+        self.assertIn(' for 1089 values, from −1.6 to 1.6 Å on both axes. ', square.text())
+        both = self.surface(self.WELLS, self.X, self.Y, 'CV1 (Å),CV2 (Å),WT (kcal/mol)').splitlines()
+        both = [both[0] + ',H7R (kcal/mol)'] + [x + ',' + x.rpartition(',')[2] for x in both[1:]]
+        self.assertIn(' For WT, the lowest minimum, A, lies at CV1', qp.compose(qp.load(self.put('both.csv', '\n'.join(both)))).text())
+
+    def test_an_angle_goes_around(self):
+        turn = lambda a, b: 5 - 3 * math.cos(math.radians(a - 180)) - 2 * math.cos(math.radians(b))
+        t = self.one(self.surface(turn, range(-180, 180, 10), range(-180, 180, 10), 'phi (deg),psi (deg),PMF (kcal/mol)'))
+        self.assertEqual([len(x) for x in (t.basins, self.one(self.surface(turn, range(-180, 180, 10), range(-180, 180, 10), 'phi,psi,PMF (kcal/mol)')).basins)], [1, 2])
+
+    def test_rough_ground_has_few_minima(self):
+        r = random.Random(1)
+        t = self.one(self.surface(lambda x, y: self.WELLS(x, y) + r.gauss(0, .15), self.X, self.Y))
+        self.assertEqual([(round(t.x.values[k], 1), way is None) for k, way, _ in t.basins][0][1], True)
+        self.assertEqual(len(t.basins), 2)
+
+    def test_other_quantities(self):
+        """Where no energy is drawn, the high values count."""
+        d = qp.compose(qp.load(self.put('y.csv', self.surface(lambda x, y: 90 - 40 * x * x - 20 * y * y, self.X, self.Y, 'pH,T (K),Yield (%)'))))
+        self.assertIn('The highest yield is 90.0%, at pH = 0.0 and T = 0.0 K, and the lowest', d.text())
+        self.assertNotIn('Minimum', d.text())
+
+    def test_the_picture(self):
+        d = qp.compose(qp.load(self.put('fes.csv', self.surface(self.WELLS, self.X, self.Y))))
+        f = d.figures[0][0].svg if hasattr(d.figures[0][0], 'svg') else ''.join(re.findall('(?s)<svg.*?</svg>', qp.render_html(d)))
+        ET.fromstring(f)
+        for word in ('>CV1 (Å)<', '>CV2 (Å)<', '>PMF (kcal/mol)<', '>A<', '>B<'):
+            self.assertIn(word, f)
+        self.assertLess(len(f), 60000)
+        self.assertGreater(len(set(re.findall(r'<path fill="(#\w+)"', f))), 6)
+        self.assertNotIn('nan', f)
+        self.assertRegex(f, r'<path fill="none" stroke="#fff"[^>]* d="M[^"]*Z"/><rect')                # the colours lie on each other: a white line hides their rims
+        steep = qp.compose(qp.load(self.put('s.csv', self.surface(lambda x, y: self.WELLS(x, y) if abs(x) < 1.55 else 5000, self.X, self.Y))))
+        self.assertRegex(steep.text(), r'Values above \d+ kcal/mol have the lightest colour\.')
+        gaps = qp.compose(qp.load(self.put('g.csv', self.surface(lambda x, y: self.WELLS(x, y) if x + y < 2 else None, self.X, self.Y))))
+        self.assertIn('White places have no value.', gaps.text())
+
+    def area(self, path):
+        """The area inside closed lines, each counted with its direction."""
+        return sum(sum(a * d - b * c for (a, b), (c, d) in zip(p, p[1:] + p[:1])) / 2 for p in path)
+
+    def test_contours(self):
+        """The outline of what lies above a level, straight between the values of neighbours."""
+        at = list(range(21))
+        cone = {(i, j): 10 - math.hypot(i - 10, j - 10) for i in at for j in at}
+        whole, high, none = qp.contours(cone, at, at, [-99, 5, 99])
+        self.assertEqual((len(whole), sorted(whole[0]), none), (1, [(0, 0), (0, 20), (20, 0), (20, 20)], []))           # the frame: only its corners
+        self.assertEqual(len(high), 1)
+        self.assertAlmostEqual(abs(self.area(high)), math.pi * 25, delta=1.2)
+        ring = qp.contours({k: -abs(v - 5) for k, v in cone.items()}, at, at, [-2])[0]                 # a hole goes the other way around
+        self.assertEqual(len(ring), 2)
+        self.assertAlmostEqual(abs(self.area(ring)), math.pi * (49 - 9), delta=2)
+        for middle, n in ((1, 1), (-1, 2)):                                                             # two high corners: joined if the middle is high
+            self.assertEqual(len(qp.contours({(0, 0): 3 + middle, (1, 1): 3 + middle, (0, 1): -3, (1, 0): -3}, [0, 1], [0, 1], [0])[0]), n)
+        part = {k: v for k, v in cone.items() if not (4 < k[0] < 16 and 4 < k[1] < 16)}                # no values in the middle
+        self.assertAlmostEqual(abs(self.area(qp.contours(part, at, at, [-99])[0])), 400 - 144)
+        self.assertEqual(qp.contours({(0, 0): 1., (2, 2): 1.}, at, at, [0]), [[]])
+
+    def test_a_coarse_map_has_a_square_with_its_value_for_every_place(self):
+        dose = 'Drug A (µM),Drug B (µM),Viability (%)\n' + ''.join('%g,%g,%.1f\n' % (a, b, 100 / (1 + a / 20 + b / 8)) for a in (0, 1, 3, 10, 30, 100) for b in (0, .5, 3, 10, 30))
+        d = qp.compose(qp.load(self.put('dose.csv', dose)))
+        f = d.figures[0][0].svg
+        at = {w: (float(x), float(y)) for x, y, w in re.findall(r'<text x="([\d.]+)" y="([\d.]+)" font-size="7" text-anchor="middle"[^>]*><tspan data-k="\d+">([\d.]+)<', f)}
+        self.assertEqual((len(at), at['100.0']), (len(set(re.findall(r',([\d.]+)\n', dose))), (min(x for x, _ in at.values()), max(y for _, y in at.values()))))
+        for k, n in ((0, 6), (1, 5)):                                       # 0, 1, 3, 10, 30, and 100 have the same room
+            places = sorted({x[k] for x in at.values()})
+            self.assertEqual(len(places), n)
+            self.assertLess(max(b - a for a, b in zip(places, places[1:])) - min(b - a for a, b in zip(places, places[1:])), .3)
+        for word in ('0', '0.5', '1', '3', '10', '30', '100'):
+            self.assertIn('>%s</text>' % word, f)
+        self.assertIn('The highest viability is 100.0%', d.text())
+
+    def test_a_number_of_nines_stands_for_no_value(self):
+        p = qp.load(self.put('wham.csv', self.surface(lambda x, y: self.WELLS(x, y) if x + y < 2 else 9999999, self.X, self.Y)))
+        y = p.tables[0].ys[0]
+        self.assertLess(max(y.values[k] for k in y.rows), 1000)
+        self.assertLess(len(y.rows), 825)
+        self.assertIn('wham.csv: "9999999.000" in the column "PMF (kcal/mol)" stands for no value.', p.tables[0].checks)
+        many = self.one('CV (Å),Count\n1,99999\n2,99998\n3,54321\n4,99999\n')
+        self.assertEqual(many.ys[0].values[0], 99999)
+
+    def test_a_title_of_an_axis_with_its_unit(self):
+        for name in 'ab':
+            self.put(name + '.csv', 'CV (Å),PMF (kcal/mol)\n1,0\n2,8\n3,1\n')
+            self.put(name + '2.csv', self.surface(self.WELLS, self.X, self.Y))
+        for files in (['a.csv', 'b.csv'], ['a2.csv', 'b2.csv']):
+            for typed, shown in (('Free energy', 'Free energy (kcal/mol)'), ('Free energy (kcal/mol)', 'Free energy (kcal/mol)'), ('ΔG / kJ/mol', 'ΔG (kJ/mol)')):
+                p = qp.load({'folder': self.dir, 'tables': [{'file': files, 'axis': typed}]})
+                d = qp.compose(p)
+                self.assertIn('>%s</text>' % shown, d.figures[0][0].svg)
+                self.assertIn('Figure 1 shows %s ' % ('ΔG' if 'G' in typed else 'free energy'), d.text())
+                self.assertEqual(json.loads(qp.as_input(p, self.dir))['tables'][0]['axis'], typed)
+
+    def test_two_maps_side_by_side(self):
+        for name, more in (('wt', 0), ('h7r', 3)):
+            self.put(name + '.csv', self.surface(lambda x, y: self.WELLS(x, y) + more * x, self.X, self.Y))
+        p = qp.load(self.dir)
+        t = p.tables[0]
+        self.assertEqual((len(p.tables), t.kind, t.name, [y.name for y in t.ys]), (1, 'map', 'PMF over CV1 and CV2', ['h7r', 'wt']))
+        d = qp.compose(p)
+        self.assertIn('Figure 1 shows PMF over CV1 and CV2 for h7r and wt, 825 values each, from −1.6 to 1.6 Å and from −1.2 to 1.2 Å. For h7r, the lowest minimum, A, lies at ', d.text())
+        f, wide = d.figures[0][0].svg, d.figures[0][0].wide
+        self.assertTrue(wide)
+        for word, n in (('h7r', 1), ('wt', 1), ('PMF (kcal/mol)', 2), ('CV1 (Å)', 2)):
+            self.assertEqual(f.count('>%s</text>' % word), n, word)
+        bars = [re.findall(r'font-size="7.5" text-anchor="start">([^<]+)<', x) for x in (f[:len(f) // 2], f[len(f) // 2:])]
+        self.assertEqual(bars[0], bars[1])                              # one scale for both
+        self.assertEqual(len(re.findall('Values[^.]*have the lightest colour', d.text())), 1)
+        entry = json.loads(qp.as_input(p, self.dir))['tables'][0]
+        self.assertEqual((entry['file'], entry['x'], entry['plot']), ({'h7r': 'h7r.csv', 'wt': 'wt.csv'}, ['CV1 (Å)', 'CV2 (Å)'], 'map'))
+        named = qp.load({'folder': self.dir, 'tables': [{'file': {'WT': 'wt.csv', 'H7R': 'h7r.csv'}, 'name': 'Two enzymes'}]}).tables
+        self.assertEqual([(x.name, x.kind, [y.name for y in x.ys]) for x in named], [('Two enzymes', 'map', ['WT', 'H7R'])])
+        self.put('far.csv', self.surface(self.WELLS, [x + 9 for x in self.X], self.Y))                  # other places
+        self.assertEqual([len(x.parts) for x in qp.load(self.dir).tables], [1, 2])
+        self.put('line.csv', 'CV1 (Å),PMF (kcal/mol)\n1,2\n2,4\n3,1\n')
+        with self.assertRaises(qp.InputError) as e:
+            qp.load({'folder': self.dir, 'tables': [{'file': ['wt.csv', 'line.csv']}]})
+        self.assertIn('Several files can only share a figure', str(e.exception))
+
+    def test_the_input(self):
+        text = self.surface(self.WELLS, self.X, self.Y)
+        p = qp.load(self.put('fes.csv', text))
+        entry = json.loads(qp.as_input(p, self.dir))['tables'][0]
+        self.assertEqual(entry, {'name': 'PMF over CV1 and CV2', 'file': 'fes.csv', 'plot': 'map', 'x': ['CV1 (Å)', 'CV2 (Å)'], 'y': ['PMF (kcal/mol)']})
+        again = qp.load({'folder': self.dir, 'tables': [entry]})
+        self.assertEqual(qp.render_html(qp.compose(again)).partition('<body')[2], qp.render_html(qp.compose(p)).partition('<body')[2])
+        t = qp.load({'folder': self.dir, 'tables': [{'file': 'fes.csv', 'x': ['CV2', {'ξ (Å)': 'CV1'}]}]}).tables[0]
+        self.assertEqual((t.kind, t.x.name, t.over.name, t.name), ('map', 'CV2', 'ξ', 'PMF over CV2 and ξ'))
+        self.assertEqual(qp.load({'folder': self.dir, 'tables': [{'file': 'fes.csv', 'plot': 'points'}]}).tables[0].kind, 'points')
+        self.put('few.csv', 'a,b,c\n1,1,2\n2,3,4\n3,2,5\n')
+        for d, why in (({'file': 'few.csv', 'plot': 'map'}, 'few.csv: a map needs a value for most pairs of "a" and "b".'), ({'file': 'few.csv', 'plot': 'map', 'x': 'c', 'y': 'a'}, 'few.csv: a map needs a value for most pairs of "c" and "b".'),
+                       ({'file': 'fes.csv', 'x': ['CV1', 'CV2', 'PMF']}, 'A table: "x" must be the heading of a column or its number, or a list of two for a map, not ["CV1", "CV2", "PMF"].'),
+                       ({'file': 'fes.csv', 'x': ['CV1', 'CV2'], 'plot': 'line'}, 'fes.csv: "plot": "line" has one column for "x", not two.')):
+            with self.subTest(why), self.assertRaises(qp.InputError) as e:
+                qp.load({'folder': self.dir, 'tables': [d]})
+            self.assertEqual(str(e.exception), why)
 
 
 class Examples(Folder):
@@ -4319,7 +4523,7 @@ class Interface(Reaction, WithTables):
         rows = got['sets'][0]['states']
         self.assertEqual([(r['label'], r['value']) for r in rows], [('R', '0.0'), ('TS', '18.8'), ('P', '−6.3')])
         self.assertEqual([x['why'] for x in got['left']], ['stops before the end of the calculation'])
-        self.assertIn('18.8 kcal/mol', re.sub('<[^>]+>', '', got['page']))
+        self.assertIn('18.8 kcal/mol', text_of(got['page']))
 
     def test_changes_made_in_the_browser(self):
         spec = self.ask('/api/paper', {'spec': {'folder': self.reaction()}})[1]['spec']
@@ -4444,7 +4648,7 @@ class Interface(Reaction, WithTables):
         self.put('kin.csv', self.KIN)
         first = got = self.ask('/api/paper', {'spec': {'folder': self.dir}})[1]
         kin, pmf = got['tables']
-        self.assertEqual(kin, {'at': 0, 'name': 'kcat and Km by variant', 'kind': 'bars', 'several': False, 'x': 'Variant', 'xname': 'Variant', 'axis': None, 'checks': [], 'curves': [
+        self.assertEqual(kin, {'at': 0, 'name': 'kcat and Km by variant', 'kind': 'bars', 'several': False, 'x': 'Variant', 'xname': 'Variant', 'over': '', 'overname': '', 'map': [], 'axis': None, 'checks': [], 'curves': [
             {'label': 'kcat (s⁻¹)', 'ref': 'kcat (s-1)', 'error': 'kcat err', 'files': ['kin.csv']}, {'label': 'Km (mM)', 'ref': 'Km (mM)', 'error': '', 'files': ['kin.csv']}], 'columns': [
                 {'ref': 'Variant', 'title': 'Variant', 'numbers': False, 'error': ''}, {'ref': 'kcat (s-1)', 'title': 'kcat (s⁻¹)', 'numbers': True, 'error': 'kcat err'},
                 {'ref': 'kcat err', 'title': 'kcat err', 'numbers': True, 'error': ''}, {'ref': 'Km (mM)', 'title': 'Km (mM)', 'numbers': True, 'error': ''}]})
@@ -4456,12 +4660,41 @@ class Interface(Reaction, WithTables):
         got = self.ask('/api/paper', {'spec': got['spec']})[1]
         self.assertEqual([(t['name'], t['x'], t['xname'], [(c['label'], c['ref'], c['error']) for c in t['curves']]) for t in got['tables'][:1]],
                          [('The barrier', 'CV (Å)', 'ξ (Å)', [('Free energy (kcal/mol)', 'PMF (kcal/mol)', '')])])
-        words = re.sub('<[^>]+>', '', got['page'])
+        words = text_of(got['page'])
         self.assertIn('Figure 1 shows free energy against ξ', words)
         self.assertNotEqual(got['spec'], first['spec'])
         del got['spec']['tables'][0]['plot']                    # another column may ask for another kind of figure
         got['spec']['tables'][0].update(x=3, y=['PMF (kcal/mol)'])
         self.assertEqual(self.ask('/api/paper', {'spec': got['spec']})[1]['tables'][0]['kind'], 'points')
+
+    def test_a_map_in_the_window(self):
+        self.put('fes.csv', Maps.surface(self, Maps.WELLS, Maps.X, Maps.Y))
+        got = self.ask('/api/paper', {'spec': {'folder': self.dir}})[1]
+        see = lambda got: [got['tables'][0][k] for k in ('name', 'kind', 'x', 'xname', 'over', 'overname', 'map', 'axis')]
+        one, two = 'CV1 (Å)', 'CV2 (Å)'
+        self.assertEqual(see(got), ['PMF over CV1 and CV2', 'map', one, one, two, two, [one, two], None])
+        self.assertEqual(got['spec']['tables'][0]['x'], [one, two])
+        got['spec']['tables'][0]['x'] = [two, {'ψ (Å)': one}]                  # the axes change places, and one gets another name
+        got = self.ask('/api/paper', {'spec': got['spec']})[1]
+        self.assertEqual(see(got), ['PMF over CV2 and ψ', 'map', two, two, one, 'ψ (Å)', [two, one], None])
+        got['spec']['tables'][0].update(plot='points', x=two)
+        got = self.ask('/api/paper', {'spec': got['spec']})[1]
+        self.assertEqual(see(got), ['PMF against CV2', 'points', two, two, '', '', [one, two], 'PMF'][:7] + [None])
+
+    def test_a_name_that_was_found_follows_the_figure(self):
+        self.put('kin.csv', self.KIN)
+        got = self.ask('/api/paper', {'spec': {'folder': self.dir}})[1]
+        t = got['spec']['tables'][0]
+        del t['plot']
+        t.update(x='Km (mM)', y=['kcat (s-1)'], error=['kcat err'])
+        got = self.ask('/api/paper', {'spec': got['spec']})[1]
+        self.assertEqual((got['tables'][0]['name'], got['tables'][0]['kind']), ('kcat against Km', 'line'))
+        got['spec']['tables'][0]['name'] = 'Mine'
+        for x in ('Variant', 'Km (mM)'):
+            got['spec']['tables'][0].update(x=x, plot='bars')
+            got = self.ask('/api/paper', {'spec': got['spec']})[1]
+            self.assertEqual(got['tables'][0]['name'], 'Mine')
+        self.assertNotIn('//', json.dumps(json.loads(qp.as_input(qp.load(self.dir), self.dir))['tables']))
 
     def test_curves_of_several_files_in_the_window(self):
         for name in ('2', '10'):                                # a page would sort these names, so they come as a list

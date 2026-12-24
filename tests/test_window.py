@@ -872,19 +872,20 @@ class Clicks:
         self.assertEqual(page.evaluate('document.activeElement.value'), 'The barrier')
         name = page.locator('.row input').nth(2)
         name.fill('Free energy')
-        self.says('Free energy against CV')
+        self.says('Figure 2 shows free energy against CV')
         self.assertEqual(page.evaluate('document.activeElement.value'), 'Free energy')
         name.press('Enter')
         self.becomes(self.names, ['kcat (s⁻¹)', 'Km (mM)', 'Free energy (kcal/mol)'])          # the unit is still that of the column
         page.fill('[data-key=xname1]', 'ξ (nm)')
-        self.says('Free energy against ξ for three values from 1 to 3 nm')
+        self.says('free energy against ξ for three values from 1 to 3 nm')
         self.assertEqual(page.eval_on_selector_all('[data-key=kind0] option', 'all => all.map(x => x.textContent)'), ['Values', 'Table'])
         page.select_option('[data-key=kind1]', 'bars')
-        self.says('Figure 2 and Table 2 show Free energy by ξ')
+        self.says('Figure 2 and Table 2 show free energy by ξ')
         page.select_option('[data-key=kind1]', 'line')
-        self.says('Free energy against ξ for three values from 1 to 3 nm')
+        self.says('free energy against ξ for three values from 1 to 3 nm')
         page.select_option('[data-key=x0]', label='Km (mM)')                    # numbers against numbers are another kind of figure
         self.becomes(self.names, ['kcat (s⁻¹)', 'Free energy (kcal/mol)'])
+        self.becomes(self.figures, ['kcat against Km', 'The barrier'])          # the name that was found goes with it
         self.says('Figure 1 shows kcat against Km')
         page.select_option('[data-key=x0]', label='kcat (s⁻¹)')                 # the two change places
         self.becomes(self.names, ['Km (mM)', 'Free energy (kcal/mol)'])
@@ -901,6 +902,43 @@ class Clicks:
         page.reload()
         self.becomes(self.figures, ['kcat and Km by variant', 'The barrier'])
         self.becomes(self.names, ['kcat (s⁻¹)', 'Km (mM)', 'Free energy (kcal/mol)'])
+
+    def test_a_map(self):
+        self.write('fes.csv', base.Maps.surface(self, base.Maps.WELLS, base.Maps.X, base.Maps.Y))
+        page = self.start('--gui', self.dir)
+        self.becomes(self.figures, ['PMF over CV1 and CV2'])
+        self.becomes(self.names, ['PMF (kcal/mol)'])
+        self.says('The lowest minimum, A, lies at CV1 = −1.0 Å and CV2 = −0.5 Å.')
+        self.assertEqual(page.eval_on_selector_all('[data-key=kind0] option', 'all => all.map(x => x.textContent)'), ['Curve', 'Points', 'Map', 'Values', 'Table'])
+        self.picture('map')
+        page.select_option('[data-key=x0]', label='CV2 (Å)')                    # the axes change places
+        self.becomes(self.figures, ['PMF over CV2 and CV1'])
+        self.says('The lowest minimum, A, lies at CV2 = −0.5 Å and CV1 = −1.0 Å.')
+        page.fill('[data-key=overname0]', 'ψ (nm)')
+        self.says('Figure 1 shows PMF over CV2 and ψ for 825 values, from −1.2 to 1.2 Å and from −1.6 to 1.6 nm.')
+        page.select_option('[data-key=kind0]', 'points')
+        self.becomes(self.figures, ['PMF against CV2'])
+        self.assertEqual(page.locator('[data-key=overname0]').count(), 0)
+        page.select_option('[data-key=add0]', label='CV1 (Å)')
+        self.becomes(self.names, ['PMF (kcal/mol)', 'CV1 (Å)'])
+        page.select_option('[data-key=kind0]', 'map')
+        self.becomes(self.figures, ['PMF over CV1 and CV2'])
+        self.becomes(self.names, ['PMF (kcal/mol)'])
+        page.reload()
+        self.becomes(self.figures, ['PMF over CV1 and CV2'])
+
+    def test_two_maps_with_one_scale(self):
+        for name, more in (('wt', 0), ('h7r', 3)):
+            self.write(name + '.csv', base.Maps.surface(self, lambda x, y: base.Maps.WELLS(x, y) + more * x, base.Maps.X, base.Maps.Y))
+        page = self.start('--gui', self.dir)
+        self.becomes(self.names, ['h7r', 'wt'])
+        page.locator('.row input').first.fill('H7R')
+        self.says('For H7R, the lowest minimum, A, lies at')
+        page.fill('[data-key=axis0]', 'Free energy (kcal/mol)')
+        self.drawn('Free energy (kcal/mol)')
+        self.picture('maps')
+        page.locator('.row button').first.click()
+        self.becomes(self.names, ['PMF (kcal/mol)'])                              # one file: its columns
 
     def test_a_figure_that_is_left_out(self):
         self.write('kin.csv', self.KIN)
