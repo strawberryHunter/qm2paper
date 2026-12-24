@@ -5371,6 +5371,19 @@ class Interface(Reaction, WithTables):
             self.assertEqual(qp.serve(), 0)
         self.assertEqual([signal.getsignal(x) for x in (signal.SIGINT, signal.SIGTERM)], before)
 
+    def test_ctrl_c_works_from_the_moment_that_it_is_offered(self):
+        """A signal that comes while a thread starts breaks a lock of Python 3.10, so the browser is opened before the line about Ctrl+C."""
+        said, late = io.StringIO(), []
+
+        class Thread(threading.Thread):
+            def start(self):
+                late.append('Ctrl+C' in said.getvalue())
+                super().start()
+        with unittest.mock.patch.object(qp.Server, 'serve_forever', lambda server: None), unittest.mock.patch.object(qp.webbrowser, 'open'), \
+                unittest.mock.patch.object(qp.threading, 'Thread', Thread), unittest.mock.patch.dict(os.environ, BROWSER=NO_BROWSER), contextlib.redirect_stdout(said):
+            qp.serve()
+        self.assertEqual((late, 'Ctrl+C stops it.' in said.getvalue()), ([False], True))
+
     @unittest.skipUnless(os.name == 'nt', 'a terminal of Windows')
     def test_nothing_is_left_when_the_window_of_the_terminal_is_closed(self):
         ask = 'import os, qm2paper as qp; s = qp.Server(0)\nwith qp.end_with_the_terminal(s): print([(s.closed(k), os.path.isdir(s.folder)) for k in (0, 1, 2)])'

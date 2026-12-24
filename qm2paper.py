@@ -7422,14 +7422,14 @@ def serve(source=None, port=0, options=None):
             raise InputError('Port %d is in use.' % port)
         server = Server(0, start)
     with end_with_the_terminal(server):
+        if os.name == 'nt' or sys.platform == 'darwin' or any(x in os.environ for x in ('BROWSER', 'DISPLAY', 'WAYLAND_DISPLAY')):
+            threading.Thread(target=webbrowser.open, args=(server.invitation(),), daemon=True).start()
         print('QM2Paper runs at\n\n  %s\n' % server.address)
         if 'SSH_CONNECTION' in os.environ:
             here = server.server_address[1]
             print('To open it from your own computer, run this there first (VS Code does it by itself):\n\n  ssh -L %d:127.0.0.1:%d %s@%s\n' % (
                 here, here, getpass.getuser(), socket.gethostname()))
         print('Ctrl+C stops it.', flush=True)
-        if os.name == 'nt' or sys.platform == 'darwin' or any(x in os.environ for x in ('BROWSER', 'DISPLAY', 'WAYLAND_DISPLAY')):
-            threading.Thread(target=webbrowser.open, args=(server.invitation(),), daemon=True).start()
         server.serve_forever()
     return 0
 
