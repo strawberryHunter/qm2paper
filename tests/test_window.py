@@ -1015,7 +1015,7 @@ class Clicks:
             for part, text in base.Workbooks.BOOK.items():
                 z.writestr(part, text.replace('State', 'Variant'))
         page.set_input_files('#filesinput', self.at('book.xlsx'))
-        self.becomes(lambda: (page.inner_text('#where'), self.figures(), page.inner_text('#wrong')), ('book', ['ΔG and Yield by variant'], ''))
+        self.becomes(lambda: (page.inner_text('#where'), self.figures(), page.inner_text('#wrong')), ('book', ['ΔG and yield by variant'], ''))
         self.assertIn('55.5', self.paper().inner_text('body'))
         with page.expect_file_chooser() as chooser:
             page.evaluate('document.getElementById("folderinput").click()')
@@ -1031,8 +1031,10 @@ class Clicks:
             page.evaluate("t => { const a = document.createElement('textarea'); a.id = 'cells'; document.body.append(a); a.value = t; a.select() }", text)
             page.keyboard.press('ControlOrMeta+c')
             page.evaluate("document.getElementById('cells').remove()")
-            where.evaluate('focus()')
+            where.evaluate("() => { focus(); window.given = false; addEventListener('paste', () => { window.given = true }) }")
             page.keyboard.press('ControlOrMeta+v')
+            if self.engine == 'webkit' and not where.evaluate('given'):          # WebKit 18 for Linux has no such key outside a field
+                where.evaluate("t => { const d = new DataTransfer(); d.setData('text/plain', t); document.body.dispatchEvent(new ClipboardEvent('paste', {clipboardData: d, bubbles: true, cancelable: true})) }", text)
         paste(self.PMF.replace(',', '\t'), page)
         self.becomes(self.figures, ['PMF against CV'])
         self.says('The maximum at 2 Å lies 18.0 kcal/mol')
@@ -1045,6 +1047,8 @@ class Clicks:
         page.keyboard.press('ControlOrMeta+v')
         self.becomes(lambda: page.input_value('[data-key=authors]'), '12.5')
         self.assertEqual((self.figures(), page.is_visible('#wrong')), (['kcat and Km by variant'], False))
+        asks = "e => (e || document.body).dispatchEvent(new Event('beforepaste', {bubbles: true, cancelable: true}))"
+        self.assertEqual([page.evaluate(asks), self.paper().evaluate(asks), page.eval_on_selector('[data-key=authors]', asks)], [False, False, True])          # Safari offers "Paste" outside a field if the page says so
 
     # ---- the paper
 
@@ -1457,6 +1461,24 @@ class Clicks:
             row = page.evaluate("""() => { const r = [...document.querySelectorAll('.si tr')].find(x => x.querySelector('small')), a = r.cells[1], t = a.getBoundingClientRect(), s = a.querySelector('small').getBoundingClientRect();
                 return [...r.cells].map(c => { const x = getComputedStyle(c, '::before'); return [x.display, parseFloat(x.height) >= s.bottom - t.top - 4] }) }""")
             self.assertEqual(row, [['inline-block', True]] * len(row))      # a number and its source are one piece: Safari tears the rows of tables
+
+    def test_a_long_table_fills_both_columns(self):
+        """Firefox breaks no table between two columns, and prints only half of the row at the end of a page."""
+        self.write('k.csv', 'Variant,kcat (s-1),error\n' + ''.join('A%dG,%.1f,0.%d\n' % (k, k * 7 % 40 + 1, k % 9 + 1) for k in range(123)))
+        p = qp.run(self.at('k.csv'), output=self.at('out'), formats=['html'])
+        page = self.browser.new_page(viewport={'width': 900, 'height': 1000})
+        self.addCleanup(page.close)
+        page.goto(pathlib.Path(p.outputs['html']).as_uri())
+        page.wait_for_selector('.long')
+        rows = page.evaluate("[...document.querySelectorAll('.long tr')].map(x => x.getBoundingClientRect()).map(r => [Math.round(r.left), r.top, r.bottom, r.width])")
+        columns = [[r for r in rows if r[0] == x] for x in sorted({r[0] for r in rows})]
+        self.assertEqual((len(rows), len(columns)), (124, 2))
+        self.assertLess(abs(len(columns[0]) - len(columns[1])), 6)
+        cells = page.evaluate("""() => { const at = c => { const r = document.createRange(); r.selectNodeContents(c); return r.getBoundingClientRect() };          // of the text: the box of a cell may end in the next column
+            return [...document.querySelectorAll('.long tr')].map(x => [...x.cells].map(at)).map(r => r.map(c => [c.right - r[0].left, Math.round((c.top + c.bottom) / 2 - (r[0].top + r[0].bottom) / 2)])) }""")
+        self.assertLess(max(abs(y) for r in cells[1:] for _, y in r), 3)                         # the cells of a row stand side by side
+        for x in list(zip(*([x for x, _ in r] for r in cells)))[1:]:                            # and under each other
+            self.assertLess(max(x) - min(x), 2)
 
     def test_where_the_browser_keeps_nothing(self):
         """Somebody may forbid pages to store anything. Then a reload starts again, and that is all."""

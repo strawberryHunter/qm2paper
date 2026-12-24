@@ -1,10 +1,11 @@
 {
-  "made by": "qm2paper 1.0.4 bb23b58b6fac",
+  "made by": "qm2paper 1.1.0 f71de4efe2da",
   "title": "Gibbs energy profile of C₆H₁₀",
   "authors": "",
   "affiliation": "",
   "abstract": "",
   "introduction": "",
+  "methods": "",
   "discussion": "",
   "conclusion": "",
   "acknowledgments": "",
@@ -40,5 +41,5 @@
       ]
     }
   ],
-  "// files as written": "0cab5a81 1ef4e286 4b363c98 73c9a6ba 9b0eaf10 e38b0439 f0c0cb09 f54bfc54 fae5d5a6 fd7027d5"
+  "// files as written": "1ef4e286 2834115a 3c7800f9 4b363c98 510cfd9c 73c9a6ba b8899b54 f0c0cb09 fae5d5a6 fd7027d5"
 }

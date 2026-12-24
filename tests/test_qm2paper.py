@@ -2860,6 +2860,7 @@ class Lines(unittest.TestCase):
                            ('at d(C–H) = 1.65 Å', 'at <nobr>d(C–H)</nobr>~=~1.65~Å'),
                            ('B3LYP/6-31G(d) and R/ts.log', '<nobr>B3LYP</nobr>/<wbr><nobr>6-31G(d)</nobr> and <nobr>R</nobr>/<wbr><nobr>ts.log</nobr>')):
             self.assertEqual(qp.prose(text).replace('\xa0', '~'), want)
+        self.assertEqual(qp.prose('The mode is \x013\x03509i\x02 cm⁻¹, not 12i cm⁻¹.').replace('\xa0', '~'), 'The mode is <a data-k="3">509i</a>~cm<sup>−1</sup>, not 12i~cm<sup>−1</sup>.')
         self.assertEqual(qp.prose('\x013\x0318.8 kcal/mol\x02 above \x014\x032.5\x02 Å').replace('\xa0', '~'), '<a data-k="3">18.8~<nobr>kcal/mol</nobr></a> above <a data-k="4">2.5</a>~Å')
 
 

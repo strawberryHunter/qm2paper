@@ -59,7 +59,7 @@ from collections import Counter, namedtuple
 from html.parser import HTMLParser
 from xml.etree import ElementTree
 
-__version__ = '1.0.4'
+__version__ = '1.1.0'
 
 EH_KCAL = 627.5094740631          # CODATA 2018
 EH_KJ = 2625.4996394799
@@ -5950,6 +5950,7 @@ sup,sub{font-size:72%;line-height:0}
 figure,.tab{margin:7pt 0 9pt;break-inside:avoid}
 .si .tab,.tab.long{break-inside:auto}
 @supports (-webkit-nbsp-mode:space){.cols>:last-child{margin-bottom:0;padding-bottom:9pt}} /* Safari: a margin at the end leaves the second column half empty */
+@supports (-moz-appearance:none){.cols .long table,.cols .long thead,.cols .long tbody{display:block}.cols .long tr{display:grid;grid-template-columns:var(--w)}.cols .long thead tr{align-items:end}} /* Firefox breaks no table between two columns */
 svg{display:block;max-width:100%;height:auto;margin:0 auto}
 figcaption,.cap{font-size:8pt;line-height:1.32;margin:5pt 0 0}
 .cap{margin:0 0 3pt;break-after:avoid}
@@ -6050,7 +6051,7 @@ def prose(s):
     all_ = s.split(' ')
     bare_ = [re.sub('\x01\\d+\x03|\x02', '', w) for w in all_]
     for a, b, w in zip([''] + bare_, bare_, all_):
-        joint = {a, b} & {'=', '±', '×'} or re.fullmatch(r'\(?[−+-]?\d[\d.,]*', a) and unit(b.rstrip('.,;:)')) or a in ('Figure', 'Figures', 'Table', 'Tables') and re.match(r'S?\d', b)
+        joint = {a, b} & {'=', '±', '×'} or re.fullmatch(r'\(?[−+-]?\d[\d.,]*i?', a) and unit(b.rstrip('.,;:)')) or a in ('Figure', 'Figures', 'Table', 'Tables') and re.match(r'S?\d', b)
         out += ['\xa0' if joint else ' ', w]
     s = whole_units(rich(''.join(out[1:])))
     return re.sub(r'(?<![^\s>])[^\s<>()]*\([^\s<>()]{1,12}[–-][^\s<>()]{1,12}\)', r'<nobr>\g<0></nobr>', s)          # d(C–H)
@@ -6075,8 +6076,9 @@ def is_text(cells):
 
 def table_html(b):
     _, number, caption, head, rows, note, wide = b
-    left = [' class="l"' * is_text([r[k] for r in rows]) for k in range(len(head))]
-    out = ['<div class="tab%s%s"><p class="cap"><b>Table %s.</b> %s</p><table><thead><tr>' % (' wide' * wide, ' long' * (len(rows) > LONG), number, prose(caption))]
+    left, long = [' class="l"' * is_text([r[k] for r in rows]) for k in range(len(head))], len(rows) > LONG
+    widths = ' style="--w:%s"' % ' '.join('%.0ffr' % (8 + max(text_width(x, 7.5) for x in head[k].split() + [r[k] for r in rows] + [' '])) for k in range(len(head))) if long else ''
+    out = ['<div class="tab%s%s"><p class="cap"><b>Table %s.</b> %s</p><table%s><thead><tr>' % (' wide' * wide, ' long' * long, number, prose(caption), widths)]
     out += ['<th%s>%s</th>' % (left[k], rich(h)) for k, h in enumerate(head)] + ['</tr></thead><tbody>']
     for r in rows:
         out.append('<tr>%s</tr>' % ''.join('<td%s>%s</td>' % (left[k], whole_units(rich(c))) for k, c in enumerate(r)))
@@ -7331,9 +7333,10 @@ const one=async()=>{while(at<good.length){const [name,file]=good[at++],r=await a
 wait('Copying '+(++done)+' of '+good.length+' files',done/good.length)}};
 await Promise.all([one(),one(),one(),one()]);await start({spec:{uploaded:batch,...named.length&&{files:named}}})}catch(e){wrong(e.message)}finally{wait()}}
 // cells from a spreadsheet are a table too
-function paste(e){const text=e.clipboardData.getData('text/plain');if(/^(INPUT|TEXTAREA)$/.test(e.target.nodeName)||!$('wait').hidden||!/\d/.test(text)||!/\S\s*\n.*\S/.test(text))return;
+const typing=e=>/^(INPUT|TEXTAREA)$/.test(e.target.nodeName),pastes=e=>{if(!typing(e))e.preventDefault()}; // Safari offers "Paste" outside a field if the page says so
+function paste(e){const text=e.clipboardData.getData('text/plain');if(typing(e)||!$('wait').hidden||!/\d/.test(text)||!/\S\s*\n.*\S/.test(text))return;
 e.preventDefault();send([['table.'+(text.includes('\t')?'tsv':'csv'),new File([text],'table')]])}
-addEventListener('paste',paste);
+addEventListener('beforepaste',pastes);addEventListener('paste',paste);
 const over=yes=>document.body.classList.toggle('over',yes),files=e=>[...e.dataTransfer.types].includes('Files'); // words that are dragged go their own way
 const above=e=>{if(files(e)){e.preventDefault();over(true)}};
 addEventListener('dragover',above);
@@ -7353,7 +7356,7 @@ size.textContent=scale===1?'':'body{position:absolute;width:calc(100%/'+scale+')
 fit();new ResizeObserver(fit).observe(stage);
 function preview(){const w=frame.contentWindow,d=w.document,y=frame.className?0:w.scrollY;d.open();d.write(shown.page);d.close();d.head.append(size);w.scrollTo(0,y);frame.className='';
 w.addEventListener('click',e=>{const a=e.target.closest('a[href^="#"]');if(a){e.preventDefault();d.getElementById(a.hash.slice(1)).scrollIntoView()}}); // it has no address of its own to go to
-w.addEventListener('keydown',paperkey);w.addEventListener('paste',paste);w.addEventListener('dragover',above);w.addEventListener('dragleave',e=>{if(!e.relatedTarget)over(false)});w.addEventListener('drop',e=>{if(!files(e))return;e.preventDefault();dispatchEvent(new DragEvent('drop',{dataTransfer:e.dataTransfer}))})}
+w.addEventListener('keydown',paperkey);w.addEventListener('beforepaste',pastes);w.addEventListener('paste',paste);w.addEventListener('dragover',above);w.addEventListener('dragleave',e=>{if(!e.relatedTarget)over(false)});w.addEventListener('drop',e=>{if(!files(e))return;e.preventDefault();dispatchEvent(new DragEvent('drop',{dataTransfer:e.dataTransfer}))})}
 function change(run,now){typed=!now||edits!==made&&typed;run();edits++;store(JSON.stringify(spec));clearTimeout(timer);timer=setTimeout(update,now?0:350)}
 async function update(){if(sending)return;sending=true;try{for(;;){const n=edits;let got,no;try{got=await api('paper',{spec})}catch(e){no=e}
 while(dragging)await sleep(50);

@@ -124,7 +124,7 @@ for s in p.sets[0].states:
     print(s.label, round(s.dE, 1))
     for file, line, text in s.dE.sources:
         print("   ", file, line, text)
-print(p.outputs["pdf"])
+print(p.outputs.get("pdf"))
 ```
 
 ## JSON keys
