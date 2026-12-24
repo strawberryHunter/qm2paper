@@ -1621,6 +1621,8 @@ class Reader:
 # ---------------------------------------------------------------- tables: CSV and other columns of numbers
 
 TABLE = re.compile(r'(?i)\.(csv|tsv|xvg)(\.gz)?$')              # these are tables even if nobody says so
+NO_TABLE = re.compile(r'(?i)\.(xyz|pdb|gro|cif|inp|com|gjf|mol2?|sdf|cube?|f?chk|gbw|hess|molden|wfn|py|sh|json|ya?ml|html?|docx?|pdf|png|jpe?g|svg|zip|tar)(\.gz)?$')
+MOST, MOST_FILES = 12, 60                                       # figures, and tables that are read, if a whole folder was given
 NOTHING = set('- – — . .. ... … ? na n/a #n/a n.a. nan nd n.d. none null #div/0! #value! #ref! #num!'.split()) | {''}
 KNOWN_UNITS = set('Å ang angstrom angstroms bohr pm nm µm μm um mm cm m fs ps ns µs μs us ms s sec K °C ° deg degree degrees rad cal kcal J kJ eV meV keV hartree hartrees Eh Ha Ry au '
                   'mol mmol M mM µM μM uM nM pM % g mg µg μg kg Da kDa amu bar atm Pa kPa MPa GPa V mV Hz kHz MHz GHz THz L mL µL μL uL ppm kT kBT RT Debye step steps frame frames'.split())
@@ -1630,7 +1632,7 @@ SOMETIMES = {'A': r'(?i)dist|length|rms|radius|coord|\bcv|\bxi\b|ξ|^[rd]\b', 'D
 class Column:
     """One column of a table. values is None if it holds words."""
 
-    table, x, rows, free = None, None, (), False                # x and rows: in a figure; free: values by name, which may be of all sizes
+    table, x, rows, free, bad = None, None, (), False, ()       # x and rows: in a figure; free: values by name, which may be of all sizes; bad: rows with words among the numbers
 
     def __init__(self, head, name, unit, cells, values=None, errors=None, decimals=0, at=0):
         self.head, self.name, self.unit, self.cells, self.values, self.errors, self.decimals, self.at = head, name, unit, cells, values, errors, max(0, decimals), at
@@ -1680,8 +1682,8 @@ class Column:
 class Sheet:
     """A table in a file, with the line that every row stands in."""
 
-    def __init__(self, path, title, columns, at, texts, notes=()):
-        self.path, self.title, self.columns, self.at, self.texts, self.notes = path, title, columns, at, texts, list(notes)
+    def __init__(self, path, title, columns, at, texts, notes=(), typed=False):
+        self.path, self.title, self.columns, self.at, self.texts, self.notes, self.typed = path, title, columns, at, texts, list(notes), typed          # typed: into the input
         for c in columns:
             c.table = self
 
@@ -1804,6 +1806,10 @@ def cut(lines, d):
 def read_table(path):
     """The table in a CSV file or in any other with columns. An InputError says why there is none."""
     called = os.path.basename(path)
+    if re.search(r'(?i)\.(xls[xmb]?|ods|numbers)$', path):
+        raise InputError('%s is a workbook. Save the sheet as CSV first.' % called)
+    if NO_TABLE.search(path):
+        raise InputError('%s is no output of Gaussian, ORCA, NWChem, Psi4, QUICK or xTB, and no table.' % called)
     lines = [(n, x) for n, x in enumerate(re.split('\r\n|\r|\n', decoded(path)), 1) if x.strip()]
     asked = re.fullmatch(r'\s*"?sep=(.)"?[;,]*\s*', lines[0][1]) if lines else None          # a line for Excel
     lines, rest = lines[bool(asked):], 0
@@ -1875,6 +1881,7 @@ def read_table(path):
         errors = [g[1] for g in got] if numeric and any(g[1] is not None for g in got) else None
         typed = [re.match(r'[^\d%s]*[\d%s]*[%s](\d*)(?:[eEdD]([-+]?\d+))?' % ((',', '.', ',') if comma else ('.', ',', '.')), x) for x in column[:1000]] if numeric else []
         columns.append(Column(called_, name or 'Column %d' % (i + 1), unit, column, [g[0] for g in got] if numeric else None, errors, max([len(m[1]) - int(m[2] or 0) for m in typed if m] or [0]), i + 1))
+        columns[-1].bad = [k for k, x in enumerate(column) if numeric and got[k][0] is None and x.lower() not in NOTHING]
     x = columns[0]
     if len(columns) > 2 and x.values and x.head.lower() in ('', 'unnamed: 0') and x.values in ([float(n) for n in range(a, len(data) + a)] for a in (0, 1)):
         columns = columns[1:]                                   # the numbers of the rows, as pandas writes them
@@ -1887,7 +1894,6 @@ def grace(text):
     return re.sub(r'\\(f\{[^}]*\}|.)', '', re.sub(r'\\s(.*?)\\N', r'_\1', text))
 
 
-NO_TABLE = re.compile(r'(?i)\.(xyz|pdb|gro|cif|inp|com|gjf|mol2?|sdf|cube?|f?chk|gbw|hess|molden|wfn|py|sh|json|ya?ml|html?|docx?|pdf|png|jpe?g|svg|zip|tar)(\.gz)?$')
 ENERGY_NAMES = (('G', r'g|gibbs|(gibbs ?)?(free ?)?energ(y|ies)(?<!^energy)(?<!^energies)|pmf|깁스 ?(자유 ?)?(에너지)?|자유 ?에너지'), ('H', r'h|enthalp(y|ies)|엔탈피'),
                 ('E0', r'e0|e ?\+ ?zpe|e ?\(zpe\)|e ?zpe|zpe[- ]corrected energ(y|ies)'), ('E', r'e|((electronic|scf|total|single[- ]point) )?energ(y|ies)|e ?(el|elec|scf|tot|dft)|(전자 ?)?에너지'))
 STATE_NAMES = r'(?i)(stationary )?(points?|states?|structures?|species|steps?|intermediates?|geometr(y|ies)|names?|labels?|id)|상태|구조|이름|Column 1'
@@ -1966,15 +1972,19 @@ class Plot:
 
     def __init__(self, kind, x, ys, name='', axis=''):
         self.kind, self.x, self.ys, self.axis = kind, x, ys, axis
+        self.parts, self.remarks = [('', self)], {}             # (name, figure) of every file that it is made of
         self.sheets = list(dict.fromkeys(y.table for y in ys))
         self.checks = [c for t in self.sheets for c in t.notes]
         for y in ys:
             y.rows = [k for k, v in enumerate(y.values) if v is not None and (kind not in ('line', 'points') or y.x.values[k] is not None)]
+        spoilt = [(c, k) for c in ys + [y.x for y in ys if y.x.values][:1] for k in c.bad]
+        self.checks += ['%s, line %d: "%s" in the column "%s" is no number, so it was left out.' % (os.path.basename(c.table.path), c.table.at[k], c.cells[k][:40], c.head) for c, k in spoilt[:3]]
+        self.checks += ['%d more cells of %s hold no number.' % (len(spoilt) - 3, os.path.basename(ys[0].table.path))] * (len(spoilt) > 3)
         self.name = name or self.sheets[0].title or self.words()
 
     def words(self):
         """'PMF against CV', 'kcat and Km by Variant'"""
-        what = join([y.name for y in self.ys]) if len(self.ys) < 4 and all(y.head for y in self.ys) else stem_of(self.sheets[0].path)
+        what = join([y.name for y in self.ys]) if len(self.ys) < 4 and all(y.head for y in self.ys) else 'Values' if self.sheets[0].typed else stem_of(self.sheets[0].path)
         return '%s %s %s' % (what, 'against' if self.kind in ('line', 'points') else 'by', self.x.name) if self.x.head else what
 
     @property
@@ -2049,7 +2059,7 @@ def plot_of(t, d):
 
     numbers_, words_ = [c for c in cols if c.values], [c for c in cols if not c.values]
     errors, owned = {}, []                                      # by the column that they belong to
-    for i, c in enumerate(numbers_):
+    for i, c in enumerate(numbers_ if 'error' not in d else ()):
         of = error_of(c.name)
         if of is not None and not any(v is not None and v < 0 for v in c.values):
             before = [o for o in numbers_[:i] if not any(o is y for y in owned)][-1:] if not of else [o for o in numbers_ if bare(o.name) == of]
@@ -2067,8 +2077,11 @@ def plot_of(t, d):
     else:
         ys = [c for c in numbers_ if c.values is not x.values and not any(c is o for o in owned) and not c.head.startswith('der_') and not (named and counts and c is cols[0])]
     for y, (_, e) in zip(ys, d.get('error', ())):
-        errors[id(y.values)] = column('', e).values
-        ys = [c for c in ys if c.values is not errors[id(y.values)]]
+        if e:
+            errors[id(y.values)] = column('', e).values
+            if errors[id(y.values)] is None:
+                raise InputError('%s: the column "%s" holds no numbers.' % (called, e))
+            ys = [c for c in ys if c.values is not errors[id(y.values)]]
     if any(y.values is None for y in ys):
         raise InputError('%s: the column "%s" holds no numbers.' % (called, next(y.head for y in ys if y.values is None)))
     if not ys:
@@ -2084,7 +2097,106 @@ def plot_of(t, d):
     for i, y in enumerate(ys):
         ys[i] = y = copy.copy(y)
         y.errors, y.x, y.free = errors.get(id(y.values), y.errors), x, kind in ('bars', 'none')
-    return Plot(kind, x, ys, d.get('name', ''), d.get('axis', ''))
+    out = Plot(kind, x, ys, d.get('name', ''), d.get('axis', ''))
+    out.remarks, out.own_axis = remarks(d), bool(d.get('axis'))
+    return out
+
+
+def typed_table(d, p, n):
+    """The columns that stand in the input itself: lists from a JSON file or from Python."""
+    columns, sizes = d['columns'], {k: len(v) for k, v in d['columns'].items()}
+    if len(set(sizes.values())) > 1:
+        a, b = next((a, b) for a, b in itertools.combinations(sizes, 2) if sizes[a] != sizes[b])
+        raise InputError('The columns of a table must have the same length: "%s" has %d rows, "%s" has %d.' % (a, sizes[a], b, sizes[b]))
+    good = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    cells = {k: ['' if x is None or isinstance(x, float) and not math.isfinite(x) else plain_number(x) if good(x) else str(x) for x in v] for k, v in columns.items()}
+    made = []
+    for i, (k, v) in enumerate(columns.items()):
+        numeric = any(map(good, v)) and all(good(x) or not y for x, y in zip(v, cells[k]))
+        name, unit = name_and_unit(k)
+        made.append(Column(k, name or 'Column %d' % (i + 1), unit, cells[k], [float(x) if good(x) else None for x in v] if numeric else None, None,
+                           max([len(x.partition('.')[2].partition('e')[0]) - int(x.partition('e')[2] or 0) for x in cells[k][:1000]] or [0]) if numeric else 0, i + 1))
+    size = max(sizes.values())
+    if not size or not any(c.values for c in made):
+        raise InputError('The columns of %s hold no numbers.' % ('the table "%s"' % d['name'] if d.get('name') else 'a table'))
+    texts = [', '.join('%s = %s' % (k, v[i]) for k, v in cells.items()) for i in range(size)]
+    where, line_ = [m.start() for m in re.finditer(r'"columns"\s*:', p.text)], 0
+    if n < len(where):                                          # the line of the first heading
+        m = re.compile(r'\{\s*"').search(p.text, where[n])
+        line_ = p.text.count('\n', 0, m.end()) + 1 if m else 0
+    return Sheet(os.path.abspath(p.source) if p.text else 'input', '', made, [line_] * size, texts, typed=True)
+
+
+def short_names(paths):
+    """What tells files apart: 'WT' and 'H7R' for pmf_WT.csv and pmf_H7R.csv."""
+    parts = [[y for y in re.split(r'[\s_\-/\\]+', re.sub(r'(?i)(\.(csv|tsv|xvg|dat|txt|out|gz))+$', '', x)) if y] or [x] for x in paths]
+    for cut_, end in ((slice(1, None), 0), (slice(0, -1), -1)):
+        while len(parts) > 1 and all(len(x) > 1 for x in parts) and len({x[end] for x in parts}) == 1:
+            parts = [x[cut_] for x in parts]
+    out = [' '.join(x) for x in parts]
+    return out if len(set(out)) == len(out) else list(paths)
+
+
+def one_figure(plots, names_, d):
+    """The curves of several files in one figure."""
+    if any(t.kind not in ('line', 'points') for t in plots):
+        raise InputError('Several files can only share a figure if their columns are numbers against numbers. Give each file a table of its own.')
+    ys = [copy.copy(y) for t in plots for y in t.ys]
+    title = shared_words(ys) if len({y.name for y in ys}) > 1 else ys[0].name
+    for y, name in zip(ys, [name if len(t.ys) == 1 else '%s, %s' % (name, y.name) for t, name in zip(plots, names_) for y in t.ys]):
+        y.name = name
+    out = Plot('line' if all(t.kind == 'line' for t in plots) else 'points', plots[0].x, ys, d.get('name', '') or ('%s against %s' % (title, plots[0].x.name) if title and plots[0].x.head else ' '.join(names_[:4])), d.get('axis') or title)
+    out.parts, out.remarks, out.own_axis = list(zip(names_, plots)), remarks(d), bool(d.get('axis'))
+    return out
+
+
+def compared(plots, root):
+    """Curves of the same quantity along the same stretch of the same coordinate go into one figure."""
+    def key(t):
+        return t.kind, t.x.name, t.x.unit, t.ys[0].name, t.ys[0].unit
+
+    def ends(t):
+        x = [t.x.values[k] for k in t.ys[0].rows]
+        return min(x), max(x)
+
+    groups = []
+    for t in plots:
+        single = t.kind == 'line' and len(t.ys) == 1 and t.ys[0].rows
+        for g in groups if single else ():
+            if g[0].kind == 'line' and len(g[0].ys) == 1 and key(g[0]) == key(t):
+                (a, b), (c, e) = ends(g[0]), ends(t)
+                if min(b, e) - max(a, c) >= .5 * (max(b, e) - min(a, c)):
+                    g.append(t)
+                    break
+        else:
+            groups.append([t])
+    return [g[0] if len(g) == 1 else one_figure(g, short_names([relative_path(t.sheets[0].path, root) for t in g]), {}) for g in groups]
+
+
+def table_input(t, root):
+    """The entry of "tables" that gives this figure again."""
+    first, heads = t.parts[0][1], Counter(c.head for c in t.sheets[0].columns)
+    sheet = first.sheets[0]
+
+    def ref(c):
+        own = next(o for o in sheet.columns if o.at == c.at)
+        name = c.head if c.head and heads[c.head] == 1 else c.at
+        return name if own.title == c.title else {c.title: name}
+
+    out = dict(t.remarks, name=t.name)
+    if sheet.typed:
+        out['columns'] = {c.head: [v if v is None or v % 1 or abs(v) > 1e15 else int(v) for v in c.values] if c.values else c.cells for c in sheet.columns}
+    elif len(t.parts) > 1:
+        out['file'] = {name: relative_path(x.sheets[0].path, root) for name, x in t.parts}
+    else:
+        out['file'] = relative_path(sheet.path, root)
+    out.update(plot=t.kind, x=ref(first.x), y=[ref(y) for y in first.ys])
+    if any(error_of(c.name) is not None or any(c.values is y.errors for y in first.ys) for c in sheet.columns if c.values):
+        found = [next((ref(c) for c in sheet.columns if c.values and c.values is y.errors), '') for y in first.ys]
+        out['error'] = found if any(found) else []
+    if t.own_axis:
+        out['axis'] = t.axis
+    return out
 
 
 def in_order(values):
@@ -3256,11 +3368,12 @@ def checks_of(st, basic):
 # ---------------------------------------------------------------- the input: a folder, a JSON file or a dict
 
 SPEC_KEYS = ('title authors affiliation folder files sets states name type energy unit numbers_in temperature level reference standard_state '
-             'quasi_harmonic exclude left_out plot x y error axis abstract introduction discussion conclusion acknowledgments output formats').split()
-TABLE_KEYS = 'name file plot x y error axis'.split()
+             'quasi_harmonic tables plot x y error axis exclude left_out abstract introduction methods discussion conclusion acknowledgments output formats').split()
+TABLE_KEYS = 'name file columns plot x y error axis'.split()
 ENERGY_KEYS = 'E E0 H G dE dE0 dH dG'.split()
 STATE_KEYS = ['label', 'files'] + ENERGY_KEYS + ['sum', 'degeneracy', 'ts']
 SET_KEYS = 'name states type energy unit numbers_in temperature level reference standard_state quasi_harmonic'.split()
+TEXTS = 'abstract introduction methods discussion conclusion acknowledgments'.split()
 CHOICES = {'type': ('auto', 'reaction', 'conformers', 'isomers', 'molecules', 'single'), 'energy': ('auto',) + tuple(ENERGIES), 'standard_state': ('1 atm', '1 M'),
            'unit': tuple(UNITS), 'numbers_in': tuple(UNITS) + ('hartree',), 'plot': PLOTS}
 
@@ -3272,7 +3385,7 @@ class Project:
         self.spec, self.base, self.source, self.text = spec, base, source, text       # text: of the JSON file, if there was one
         self.sets, self.left, self.used, self.other, self.files = [], [], 0, 0, []
         self.rows = {}                                          # by state of the input: {key: place} of the numbers that come from a table
-        self.tables = []                                        # figures from tables that hold no states
+        self.tables, self.idle = [], []                         # figures from tables that hold no states; files with tables that nobody asked for
         self.outputs, self.made, self.notes = {}, [], []            # made: all files written
 
 
@@ -3281,7 +3394,7 @@ def check_keys(d, allowed, where):
         raise InputError('%s must be an object in braces { }.' % upper(where))
     for k in d:
         if k not in allowed and k != 'made by' and not k.startswith('//'):
-            hint = difflib.get_close_matches(k, allowed, 1, .5)
+            hint = [x for x in allowed if x.lower() == k.lower()] or difflib.get_close_matches(k, allowed, 1, .5)
             raise InputError('Unknown key "%s" in %s.%s' % (k, where, ' Did you mean "%s"?' % hint[0] if hint else ' Known keys: ' + ', '.join(allowed)))
 
 
@@ -3325,8 +3438,14 @@ def value(k, v, where):
         return v if isinstance(v, bool) else wrong('true or false')
     if k in ('x', 'y', 'error'):                                # columns: "PMF", 2, {"New name (unit)": "PMF"}, or a list of these for y and error
         many = [y for x in (v if isinstance(v, list) and k != 'x' else [v]) for y in (x.items() if isinstance(x, dict) else [('', x)])]
-        good = many and all(isinstance(x, str) and x.strip() or isinstance(x, int) and not isinstance(x, bool) for _, x in many) and (k != 'x' or len(many) == 1)
+        good = (many or k == 'error') and all(isinstance(x, str) and (x.strip() or k == 'error') or isinstance(x, int) and not isinstance(x, bool) for _, x in many) and (k != 'x' or len(many) == 1)
         return [(a, str(x)) for a, x in many] if good else wrong('the heading of a column or its number' + ', or a list of these' * (k != 'x'))
+    if k == 'file':                                             # "pmf.csv", a list of files, or {"WT": "wt.csv", "H7R": "h7r.csv"}
+        many = list(v.items()) if isinstance(v, dict) else [('', x) for x in (v if isinstance(v, list) else [v])]
+        return many if many and all(isinstance(x, str) and x.strip() for _, x in many) else wrong('the name of a file, or an object like {"WT": "wt.csv", "H7R": "h7r.csv"}')
+    if k == 'columns':
+        good = isinstance(v, dict) and v and all(isinstance(x, list) and all(y is None or isinstance(y, (str, int, float)) for y in x) for x in v.values())
+        return v if good else wrong('an object like {"CV (Å)": [1.0, 1.5], "PMF (kcal/mol)": [0.0, 3.2]}')
     if k == 'left_out':
         return v if isinstance(v, dict) else wrong('an object in braces { }')
     if k == 'formats' and isinstance(v, str):
@@ -3334,7 +3453,7 @@ def value(k, v, where):
     if k in ('files', 'exclude', 'sum', 'formats'):
         many = v if isinstance(v, list) else [v]
         return many if all(isinstance(x, str) for x in many) else wrong('a string or a list of strings')
-    joint = ', ' if k in ('authors', 'affiliation') else '\n\n' if k in ('abstract', 'introduction', 'discussion', 'conclusion', 'acknowledgments') else ''
+    joint = ', ' if k in ('authors', 'affiliation') else '\n\n' if k in TEXTS else ''
     many = v if isinstance(v, list) and joint else [v]
     return joint.join(map(str, many)) if all(isinstance(x, (str, int, float)) and not isinstance(x, bool) for x in many) else wrong('a string')
 
@@ -3342,16 +3461,16 @@ def value(k, v, where):
 def tidy(d, allowed, where, energy=''):
     """The input with every value in its type, and the short forms written out."""
     check_keys(d, allowed, where)
-    out = {k: v if k.startswith('//') else value(k, v, where) for k, v in d.items() if v is not None and k not in ('states', 'sets')}
+    out = {k: v if k.startswith('//') else value(k, v, where) for k, v in d.items() if v is not None and k not in ('states', 'sets', 'tables')}
     energy = out.get('energy') or energy
-    for k, name in (('states', 'label'), ('sets', 'name')):
+    for k, name in (('states', 'label'), ('sets', 'name'), ('tables', 'name')):
         v = d.get(k)
         if v is None:
             continue
         if isinstance(v, dict):                                 # {"R": 0, "TS": 20.5} or {"R": "r.log", "TS": "ts.log"}
             if any(isinstance(x, (int, float)) for x in v.values()) and energy not in ENERGIES:
                 raise InputError('Say which energy the numbers are with "energy": "G", "H", "E0" (E + ZPE) or "E".')
-            v = [dict({name: a}, **(x if isinstance(x, dict) else {energy: x} if isinstance(x, (int, float)) else {'files': x})) for a, x in v.items()]
+            v = [dict({name: a}, **(x if isinstance(x, dict) else {energy: x} if isinstance(x, (int, float)) else {'file' if k == 'tables' else 'files': x})) for a, x in v.items()]
         if not isinstance(v, list):
             raise InputError('%s: "%s" must be a list in brackets [ ].' % (upper(where), k))
         out[k] = []
@@ -3360,9 +3479,11 @@ def tidy(d, allowed, where, energy=''):
                 out[k].append(x)
                 continue
             called = '%s "%s"' % (k[:-1], x[name]) if isinstance(x, dict) and x.get(name) else 'a ' + k[:-1]
-            out[k].append(tidy(x, STATE_KEYS if k == 'states' else SET_KEYS, called, energy))
+            out[k].append(tidy(x, {'states': STATE_KEYS, 'sets': SET_KEYS, 'tables': TABLE_KEYS}[k], called, energy))
             if k == 'states' and not out[k][-1].get('label', '').strip():
                 raise InputError('A state has %s: %s' % ('an empty label' if 'label' in x else 'no "label"', json.dumps(x, ensure_ascii=False)[:80]))
+            if k == 'tables' and ('file' in out[k][-1]) == ('columns' in out[k][-1]):
+                raise InputError('%s needs a "file" or "columns"%s.' % (upper(called), ', not both' * ('file' in out[k][-1])))
     return out
 
 
@@ -3439,6 +3560,13 @@ def take_rows(g, spec, p, sheets):
     return g
 
 
+def ordinary(x):
+    """What Python programs hand over: columns from numpy and pandas, paths."""
+    if hasattr(x, 'to_dict') and hasattr(x, 'columns'):
+        return x.to_dict('list')
+    return x.tolist() if hasattr(x, 'tolist') else str(x)
+
+
 def plain_number(x):
     return re.sub(r'\.0$', '', repr(float(x)))
 
@@ -3447,7 +3575,7 @@ def load(source, reader=None, **options):
     """Read a folder, a JSON file or a dict and work everything out."""
     text, base, name = '', os.getcwd(), 'the input'
     if isinstance(source, dict):
-        spec = json.loads(json.dumps(source, default=str))
+        spec = json.loads(json.dumps(source, default=ordinary))
     elif not isinstance(source, (str, os.PathLike)):
         raise InputError('The input must be an object in braces { }.')
     elif os.path.isdir(source):
@@ -3473,7 +3601,7 @@ def load(source, reader=None, **options):
     typed_numbers(spec, text, os.path.abspath(source) if text else 'input')        # in the unit of the file, whatever unit is asked for now
     for k, v in options.items():                                # what is asked for now wins over what the file says
         spec[k] = v
-        for g in spec.get('sets', ()):
+        for g in spec.get('sets', []) + spec.get('tables', []):
             if k not in ('name', 'states'):
                 g.pop(k, None)
     for f in spec.get('formats') or ():
@@ -3516,6 +3644,7 @@ def build(p, reader):
     closed = []
     if 'folder' in spec:
         p.files = files_below(root, closed)
+    figures_ = [dict({k: spec[k] for k in TABLE_KEYS if k in spec and k not in ('name', 'file', 'columns')}, **d) for d in spec.get('tables', ())]
     named = set()                                               # files that are asked for by name, or by the end of it
     if 'files' in spec:
         for g in spec['files']:
@@ -3533,25 +3662,44 @@ def build(p, reader):
                 if not hit:
                     raise InputError('%s: no file matches "%s".' % (x['label'], g))
                 p.files += [f for f in hit if f not in p.files]
-    if not p.files and not any(isinstance(x, dict) and set(x) & set(ENERGY_KEYS) for x in wanted):
+    for d in figures_:                                          # and so may tables
+        found = []
+        for name, g in d.get('file', ()):
+            hit = [f for f in matching(None, g, root) if os.path.isfile(f)]
+            if not hit:
+                raise InputError('No file matches "%s".' % g)
+            found += [(name if len(hit) == 1 else '', f) for f in hit]
+        d['file'] = found
+        p.files += [f for _, f in found if f not in p.files]
+        named |= {f for _, f in found}
+    if not p.files and not figures_ and not any(isinstance(x, dict) and set(x) & set(ENERGY_KEYS) for x in wanted):
         raise InputError('Nothing to read: give a "folder", or "states" with numbers.' if 'folder' not in spec else 'The folder %s is empty.' % root)
 
     out = matching(p.files, spec.get('exclude', ()), root)
     p.left = [Left(f, 'excluded by the input', None) for f in out] + [Left(e.filename, 'cannot be opened (%s)' % e.strerror, None) for e in closed]
-    jobs, sheets, bad, reader.done, reader.total = [], {}, {}, 0, len(p.files)
-    named |= {f for x in wanted if isinstance(x, dict) for g in x.get('files', ()) for f in matching(p.files, g, root)}
+    jobs, sheets, bad, maybe, reader.done, reader.total = [], {}, {}, [], 0, len(p.files)
+    named |= {f for x in wanted if isinstance(x, dict) for g in x.get('files', ()) for f in matching(p.files, [g, file_of(g)], root)}
+    loose = []
     for f in p.files:
         got = None if f in out else reader(f)
         if got is not None:
             jobs += got[0]
             p.left += got[1]
-        elif f not in out and (f in named and not NO_TABLE.search(f) or TABLE.search(f)):
-            try:
+        elif f not in out:
+            (loose if f in named or TABLE.search(f) else maybe).append(f)
+    if jobs or listed_ or figures_ or named & set(loose):       # there is enough to write about, so the others wait until somebody asks for them
+        p.idle = [f for f in loose if f not in named]
+        loose = [f for f in loose if f in named]
+    elif not loose:                                             # at last a look at files that may be anything
+        loose = [f for f in maybe if re.search(r'(?i)\.(dat|txt|out)(\.gz)?$', f)]
+    extra = [f for f in loose if f not in named][MOST_FILES:]
+    for f in loose:
+        try:
+            if f not in extra:
                 sheets[f] = reader.table(f)
-            except InputError as e:
-                bad[f] = str(e)
-        else:
-            p.other += f not in out
+        except InputError as e:
+            bad[f] = str(e)
+    p.idle += extra
     listed_ = [take_rows(g, spec, p, sheets) for g in listed_]
     wanted = [x for g in listed_ for x in g.get('states', ())]
 
@@ -3577,7 +3725,7 @@ def build(p, reader):
             p.left += left
     pool = [s for v in pools.values() for s in v]
 
-    if listed_:
+    if listed_ or figures_ and spec.get('sets') == []:
         p.sets = [listed_set(g, list(own.values()) + pools.get(g.get('level', ''), []), own, p) for g in listed_]
         now = {g.energy for g in p.sets}                        # that something lacks another energy is no reason
         past = set() if 'auto' in now else {v for k, v in MISSING.items() if k not in now}
@@ -3592,14 +3740,24 @@ def build(p, reader):
         p.left += left
         p.sets.sort(key=lambda g: natural(g.name))
 
-    rows = {v for x in p.rows.values() for v in x.values()}
+    for n, d in enumerate(figures_):
+        if 'columns' in d:
+            p.tables.append(plot_of(typed_table(d, p, sum('columns' in x for x in figures_[:n])), d))
+            continue
+        for _, f in d['file']:
+            if f not in sheets:
+                raise InputError(bad.get(f) or '%s is an output of a program and no table.' % os.path.basename(f))
+        plots = [plot_of(sheets[f], d) for _, f in d['file']]
+        names_ = [a or b for (a, _), b in zip(d['file'], short_names([relative_path(f, root) for _, f in d['file']]))]
+        p.tables.append(plots[0] if len(plots) == 1 else one_figure(plots, names_, d))
+    rows, plots, shown = {v for x in p.rows.values() for v in x.values()}, [], {f for d in figures_ for _, f in d.get('file', ())}
     taken = {file_of(f) for f in rows}
-    for f, t in sheets.items():                                 # tables that no state of the input names
+    for f, t in sheets.items():                                 # tables that no state and no figure of the input names
         kind = spec.get('type', '')
-        found = states_of(t, '' if kind == 'auto' else kind) if f not in taken else None
+        found = states_of(t, '' if kind == 'auto' else kind) if f not in taken | shown and not set(spec) & {'plot', 'x', 'y'} else None
         if f in taken:
             p.left += [Left('%s#%d' % (f, n), 'not in the list of states', None) for n in t.at if '%s#%d' % (f, n) not in rows]
-        elif found and (f in named or not jobs and not listed_):
+        elif found:
             d, left = set_of(t, *found)
             d = take_rows(dict(d, **{k: spec[k] for k in SET_KEYS if k in spec and k not in ('name', 'states', 'reference')}), spec, p, sheets)
             g = listed_set(d, [], own, p)
@@ -3611,8 +3769,13 @@ def build(p, reader):
                 g.checks.append('The column%s %s of %s %s not in this paper.' % ('s' * (len(more) > 1), listed(more), os.path.basename(f), 'are' if len(more) > 1 else 'is'))
             p.sets.append(g)
             p.left += left
-        elif f in named or not jobs and not listed_:
-            p.tables.append(plot_of(t, {k: spec[k] for k in TABLE_KEYS if k in spec and k not in ('name', 'file')}))
+        elif f not in shown:
+            plots.append(plot_of(t, {k: spec[k] for k in TABLE_KEYS if k in spec and k not in ('name', 'file', 'columns')}))
+    plots = compared(plots, root)
+    extra = [x for x in plots if not all(t.path in named for t in x.sheets)][MOST:]
+    p.idle += [t.path for x in extra for t in x.sheets]
+    p.tables += [x for x in plots if x not in extra]
+    p.other = len([f for f in p.files if f not in sheets and f not in out]) - len({file_of(j.place) for j in jobs})
 
     zero = spec.get('reference')
     if zero and not any(same_name(s.label, zero) for g in p.sets for s in g.states):
@@ -3645,11 +3808,11 @@ def build(p, reader):
         p.sets.remove(g)
         p.left += [Left(j.place, 'no energy at ' + g.wanted, None) for s in g.basic() for j in s.jobs]
     p.sets = [g for g in p.sets if g.states]
-    if bad and not p.sets and not p.tables and not p.left:
+    if bad and not p.sets and not p.tables and not p.left and (named or len(p.files) == 1):
         raise InputError(next(iter(bad.values())))
     if not p.sets and not p.tables and not p.left:
-        raise InputError('%s in %s is %s output of Gaussian, ORCA, NWChem, Psi4, QUICK or xTB.' % (
-            ('The one file', root, 'not an') if len(p.files) == 1 else ('None of the %d files' % len(p.files), root, 'an')))
+        raise InputError('%s in %s is %s output of Gaussian, ORCA, NWChem, Psi4, QUICK or xTB%s.' % (
+            ('The one file', root, 'not an', ', and no table') if len(p.files) == 1 else ('None of the %d files' % len(p.files), root, 'an', ' or a table')))
     if not p.sets and not p.tables:
         raise InputError('No finished calculation found in %s. Left out: %s' % (root, '; '.join('%s (%s)' % (os.path.basename(l.file), l.why) for l in p.left[:5])))
     for g in p.sets:                                            # single points nobody asked for
@@ -4289,7 +4452,7 @@ def draw_curves(t, marks):
         turns = t.turns[t.ys.index(g[0])] if t.turns and len(g) == 1 else []
         v = [y.values[k] + s * (y.errors[k] or 0 if y.errors else 0) for y in g for k in y.rows for s in (-1, 1)]
         lo, hi = both if equal else extent(v, .13 if turns else .06, not turns)
-        fy, title = scaled(lo, hi, t.axis or g[0].name if len(g) == 1 else t.axis or shared_words(g), g[0].unit)
+        fy, title = scaled(lo, hi, t.axis or (g[0].name if len(g) == 1 else shared_words(g)), g[0].unit)
         at, digits = ticks(lo * fy, hi * fy, unit=g[0].unit)
         parts.append((g, turns, lo, hi, fy, title, max([text_width(show(a, digits), 7.5) for a in at] or [0]) + (22 if title else 9)))
     margins = [max(p[-1] for p in parts[c::across]) for c in range(min(across, len(parts)))]
@@ -5011,11 +5174,11 @@ def plot_results(d, t, many):
     """Words, figure and tables for columns of numbers."""
     mark, f = d.marks.mark, draw_table(t, d.marks)
     fig, tab = 1 + sum(not x[1] for x in d.figures), 1 + sum(b[0] == 'tab' and not b[1].startswith('S') for b in d.blocks)
-    tail = 1 + sum(b[0] == 'tab' and b[1].startswith('S') for b in d.blocks) + sum(len(x.later) for x in d.p.tables if hasattr(x, 'later'))
+    tail = 1 + sum(b[0] == 'tab' and b[1].startswith('S') for b in d.blocks) + sum(len(x.later) for x in d.p.tables)
     if many:
         d.add('h2', t.name)
     names, n, short = listed([y.name for y in t.ys]), max(len(y.rows) for y in t.ys), summary(t, mark)
-    small_, t.later, t.shown = n <= LONG, [], []
+    small_ = n <= LONG
     if t.kind in ('line', 'points'):
         x = [y.x.values[k] for y in t.ys for k in y.rows]
         text = 'Figure %d shows %s against %s for %s values%s.' % (fig, names, t.x.name, number(n), ' from %s to %s' % (t.x.show(min(x)), with_unit(t.x, t.x.show(max(x)))) if t.kind == 'line' else '')
@@ -5086,7 +5249,7 @@ def supporting(d):
             t.shown.append('Table ' + d.blocks[-1][1])
     if p.tables:
         d.table('Files with the values of figures and tables.', ['Shown in', 'File', 'Lines', 'Columns'], [
-            [', '.join(t.shown), place_of(Src(x.path, 0, ''), p), spans(x.at[k] for y in t.ys if y.table is x for k in y.rows), ', '.join(used_columns(t, x))] for t in p.tables for x in t.sheets], prefix='S')
+            [', '.join(t.shown), place_of(Src(x.path, 0, ''), p), spans(x.at[k] for y in t.ys if y.table is x for k in y.rows if x.at[k]), ', '.join(used_columns(t, x))] for t in p.tables for x in t.sheets], prefix='S')
     for g in p.sets:
         if g.type in ALIKE and len(g.states) > LONG:
             conformer_table(d, g, g.states, prefix='S')
@@ -5209,6 +5372,8 @@ def paragraphs(text):
 def compose(p):
     """Write the paper for a project."""
     d, spec = Doc(p), p.spec
+    for t in p.tables:
+        t.shown, t.later = [], []                               # where it is found: in the paper, and what the supporting information adds
     d.add('title', spec.get('title') or auto_title(p))
     for k in ('authors', 'affiliation'):
         if spec.get(k):
@@ -5218,9 +5383,11 @@ def compose(p):
         d.add('h1', 'Introduction')
         for x in paragraphs(spec['introduction']):
             d.add('p', x)
-    if any(g.recipe for g in p.sets):
+    if any(g.recipe for g in p.sets) or spec.get('methods'):
         d.add('h1', 'Computational methods')
         methods(d)
+        for x in paragraphs(spec.get('methods', '')):
+            d.add('p', x)
     d.add('h1', 'Results and discussion' if spec.get('discussion') else 'Results')
     for g in p.sets:
         results(d, g, len(p.sets) + len(p.tables) > 1)
@@ -5363,7 +5530,7 @@ def place(x):
 
 
 def is_text(cells):
-    return not all(re.fullmatch(r'[<−+\d.i]*(~\{.*\})?', plain(c)) for c in cells)
+    return not all(re.fullmatch(r'[<−+\d.i]*( × 10(\^\{−?\d+\}|[⁻⁰¹²³⁴-⁹]+))?( ± [\d.]+)?(~\{.*\})?', plain(c)) for c in cells)
 
 
 def table_html(b):
@@ -5445,7 +5612,8 @@ def output_folder(p):
     if not isinstance(p.source, dict) and p.text and is_own_output(p.base):
         return p.base                                           # an edited paper.json goes back to where it came from
     stem = os.path.splitext(os.path.basename(p.source))[0] if p.text else ''
-    name = stem if stem not in ('', 'input', 'paper') else os.path.basename(p.root) if p.files else ''
+    alone = len(p.files) == 1 and 'folder' not in p.spec and not p.used and re.sub(r'(?i)(\.(csv|tsv|xvg|dat|txt|out|gz))+$', '', os.path.basename(p.files[0]))          # a table
+    name = stem if stem not in ('', 'input', 'paper') else alone or os.path.basename(p.root) if p.files else ''
     return os.path.abspath(name + '_paper' if name else 'paper')
 
 
@@ -5593,11 +5761,12 @@ def as_input(p, place, sums='', whole=False):
     whole: with the states that lack the energy or the level that is shown. The window offers others, which they may have.
     """
     spec, body = p.spec, remarks(p.spec)
-    for k in ('title', 'authors', 'affiliation', 'abstract', 'introduction', 'discussion', 'conclusion', 'acknowledgments'):
+    for k in ['title', 'authors', 'affiliation'] + TEXTS:
         body[k] = spec.get(k) or (small(auto_title(p)) if k == 'title' else '')
     if p.files:
         body['folder'] = place
-    body['sets'] = []
+    if p.sets or p.left or not p.tables:
+        body['sets'] = []
     for g in p.sets:
         x = dict(g.remarks, name=g.name, type=g.type, energy=g.energy, unit=g.unit)
         units = {v.unit for s in g.states for y in s.parts + [s] for k, v in y.numbers.items() if k not in y.rows}
@@ -5632,6 +5801,8 @@ def as_input(p, place, sums='', whole=False):
                 y['ts'] = s.is_ts
             x['states'].append(y)
         body['sets'].append(x)
+    if p.tables:
+        body['tables'] = [table_input(t, p.root) for t in p.tables]
     if spec.get('exclude'):
         body['exclude'] = spec['exclude']
     if spec.get('formats'):
@@ -5641,7 +5812,8 @@ def as_input(p, place, sums='', whole=False):
     if sums:
         body[SUMS] = sums
     text = json.dumps(dict({'made by': 'qm2paper %s %s' % (__version__, check_sum(body))}, **body), indent=2, ensure_ascii=False)
-    # short lists on one line
+    # short lists on one line, and all of numbers
+    text = re.sub(r'\[\s+((?:-?[\d.]+(?:[eE][-+]?\d+)?|null)(?:,\s+(?:-?[\d.]+(?:[eE][-+]?\d+)?|null))*)\s+\]', lambda m: '[%s]' % ' '.join(m.group(1).split()), text)
     return re.sub(r'\[\s+((?:"[^"\n]*"|[-\d.]+)(?:,\s+(?:"[^"\n]*"|[-\d.]+)){0,5})\s+\]', lambda m: '[%s]' % re.sub(r'\s*\n\s*', ' ', m.group(1)), text) + '\n'
 
 
@@ -5655,6 +5827,25 @@ def numbers(p):
         return [g.name, s.label, name, repr(float(x)) if src else '%.*f' % (digits, x), unit, place_of(src, p) if src else '', src.line or '' if src else '',
                 ' ' + quoted if quoted[:1] in ('=', '+', '-', '@') else quoted, '' if src else x.how]
 
+    def cell(t, label, name, x, unit):
+        return row(namedtuple('T', 'name')(t.name), namedtuple('S', 'label')(label), name, x, unit)
+
+    for t in p.tables:
+        lead = lambda y: y.name + ', ' if len(t.ys) > 1 else ''
+        for y in t.ys if t.kind in ('bars', 'none') else ():
+            for k in y.rows:
+                yield cell(t, y.x.cells[k], y.name, y.num(k), y.unit)
+        for y, turns in zip(t.ys, t.turns):
+            for x in turns:
+                yield cell(t, '%s%s at %s' % (lead(y), x.word.lower(), at_x(y, x.row)), y.name if len(t.parts) == 1 else t.axis, y.num(x.row), y.unit)
+        for y in t.ys if t.kind == 'line' and not t.turns else ():
+            for name, x in zip(('mean', 'standard deviation', 'lowest', 'highest'), spread(y) if y.rows else ()):
+                yield cell(t, lead(y) + name, y.name if len(t.parts) == 1 else t.axis, x, y.unit)
+        for y in t.ys if t.kind == 'points' else ():
+            r, mean, _ = agreement(y) if y.rows else (None, None, 0)
+            for name, x, unit in (('correlation coefficient', r, ''), ('mean absolute difference', mean, y.unit)):
+                if x is not None:
+                    yield cell(t, name, '%s against %s' % (y.name, y.x.name), x, unit)
     total = {'E': 'E', 'E0': 'E + ZPE', 'H': 'H', 'G': 'G'}
     for g in p.sets:
         for s in g.basic():
@@ -6653,13 +6844,28 @@ def report(p):
         for s in g.states:
             out.append('  %s%s %s%s' % (s.label, ' ' * (max(size.values()) - size[s.label]), '%9.*f' % (2 if g.unit != 'meV' else 0, s.dE) if s.dE is not None else '%16.6f hartree' % s.value,
                                         '%8s %%' % percent(s.share) if s.share is not None else ''))
+    for t in p.tables:
+        head, rows = (summary(t, lambda x, text: text) or ('', '', []))[1:3] if t.kind == 'line' else value_table(t, lambda x, text: text)
+        out.append('%s: %s' % (t.name, count(max(len(y.rows) for y in t.ys), 'value')) + (', %s' % count(len(t.ys), 'column' if t.kind in ('bars', 'none') else 'curve') if len(t.ys) > 1 else ''))
+        rows = [[unmarked(small(x)) for x in r] for r in [head] + rows]
+        wide = [max(text_columns(r[k]) for r in rows) for k in range(len(head))]
+        for r in rows[:16]:
+            out.append('  ' + '  '.join(x + ' ' * (w - text_columns(x)) if n == 0 or is_text([y[n] for y in rows[1:]]) else ' ' * (w - text_columns(x)) + x for n, (x, w) in enumerate(zip(r, wide))).rstrip())
+        out += ['  and %d more rows' % (len(rows) - 16)] * (len(rows) > 16)
     checks = to_check(p)
     if checks:
         out += ['', 'To check'] + ['  - ' + c for c in checks]
     if p.left:
         out += ['', 'Not used'] + ['  %s: %s%s' % (place_of(Src(l.file, 0, ''), p), l.why, ' (line %d)' % l.src.line if l.src else '') for l in p.left[:40]]
         out += ['  and %d more, see paper.json' % (len(p.left) - 40)] if len(p.left) > 40 else []
+    if p.idle:
+        out += ['', 'Tables that were not used: %s. Name them in "files" to see them.' % listed([place_of(Src(f, 0, ''), p) for f in p.idle], 8)]
     return '\n'.join(out)
+
+
+def text_columns(s):
+    """The room a text takes in a terminal."""
+    return sum(0 if unicodedata.combining(c) else 1 + is_wide(c) for c in s)
 
 
 def say(text):
@@ -6684,6 +6890,9 @@ def main(argv=None):
     ap.add_argument('--reference', metavar='STATE', help='state that is set to zero')
     ap.add_argument('--exclude', action='append', metavar='PATTERN', help='files to leave out; may be given more than once')
     ap.add_argument('--quasi-harmonic', action='store_true', default=None, help='quasi-harmonic entropies after Grimme')
+    ap.add_argument('--plot', help='what a table becomes: line, points, bars (a row for every name) or none (the table alone)')
+    ap.add_argument('-x', metavar='COLUMN', help='heading or number of the column on the horizontal axis')
+    ap.add_argument('-y', action='append', metavar='COLUMN', help='column to draw against it; may be given more than once')
     ap.add_argument('--gui', action='store_true', help='open the browser interface with this input')
     ap.add_argument('--port', type=int, default=0, help='port of the browser interface')
     ap.add_argument('--version', action='version', version='qm2paper ' + __version__)
@@ -6691,7 +6900,7 @@ def main(argv=None):
     for f in (sys.stdout, sys.stderr):
         if hasattr(f, 'reconfigure'):                           # terminals that cannot show every sign
             f.reconfigure(errors='replace')
-    options = {k: getattr(a, k) for k in ('output', 'formats', 'title', 'authors', 'type', 'energy', 'unit', 'temperature', 'level', 'reference', 'exclude', 'quasi_harmonic')}
+    options = {k: getattr(a, k) for k in ('output', 'formats', 'title', 'authors', 'type', 'energy', 'unit', 'temperature', 'level', 'reference', 'exclude', 'quasi_harmonic', 'plot', 'x', 'y')}
     try:
         source = a.source[0] if len(a.source) == 1 else {'files': [os.path.abspath(x) for x in a.source]} if a.source else None
         if source == '-':

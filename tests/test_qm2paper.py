@@ -3463,6 +3463,177 @@ class TablesOfValues(WithTables):
         self.assertEqual(tables[1], (['x (Å)', 'y', 'Line'], [['1', '2', '2'], ['2', '4', '3'], ['3', '5', '4']]))
 
 
+class TablesInTheInput(WithTables):
+    """"tables" in the JSON file says what to draw, and everything around a table: names, folders, numbers, messages."""
+    WT, H7R = ('CV (Å),PMF (kcal/mol),err\n1,0.0,0.1\n2,%s,0.3\n3,-2.0,0.2\n' % x for x in ('18.0', '21.5'))
+
+    def error(self, source, **k):
+        with self.assertRaises(qp.InputError) as e:
+            qp.load(source, **k)
+        return str(e.exception)
+
+    def test_a_table_as_it_is_wanted(self):
+        self.put('a.csv', 'step,time (ns),RMSD (nm),Rg (nm),noise\n1,0.5,0.10,1.8,0.01\n2,1.0,0.20,1.9,0.02\n3,1.5,0.15,1.7,0.01\n')
+        p = qp.load({'folder': self.dir, 'tables': [{'name': 'Drift', 'file': 'a.csv', 'x': 'time', 'y': {'Backbone (Å)': 'RMSD (nm)'}, 'error': 'noise'}, {'file': 'a.csv', 'x': 2, 'y': ['rg', 3], 'plot': 'points', 'axis': 'Length'}]})
+        a, b = p.tables
+        self.assertEqual((a.name, a.kind, a.x.title, [(y.name, y.unit, y.errors) for y in a.ys]), ('Drift', 'line', 'time (ns)', [('Backbone', 'Å', [.01, .02, .01])]))
+        self.assertEqual((b.name, b.kind, b.x.title, [(y.name, y.errors) for y in b.ys], b.axis), ('Rg and RMSD against time', 'points', 'time (ns)', [('Rg', None), ('RMSD', None)], 'Length'))
+        self.assertIn('>Length (nm)<', qp.draw_table(b, qp.Marks()).svg)
+        text = qp.compose(p).text()
+        self.assertIn('Results\nDrift\nFigure 1 shows Backbone against time', text)
+        self.assertIn('Rg and RMSD against time\nFigure 2 shows Rg and RMSD against time', text)
+
+    def test_mistakes_in_the_input(self):
+        self.put('a.csv', self.WT)
+        for d, why in (({'file': 'a.csv', 'x': 'xi'}, 'a.csv has no column "xi". It has "CV (Å)", "PMF (kcal/mol)" and "err".'), ({'file': 'b.csv'}, 'No file matches "b.csv".'),
+                       ({'x': 'CV'}, 'A table needs a "file" or "columns".'), ({'file': 'a.csv', 'plot': 'pie'}, 'A table: "plot" must be one of line, points, bars, none, not "pie".'),
+                       ({'file': 'a.csv', 'Y': 'PMF'}, 'Unknown key "Y" in a table. Did you mean "y"?'), ({'file': 'a.csv', 'y': []}, 'A table: "y" must be the heading of a column or its number, or a list of these, not [].'),
+                       ({'columns': {'a': [1, 2], 'b': [1]}}, 'The columns of a table must have the same length: "a" has 2 rows, "b" has 1.'), ({'columns': [1, 2]}, 'A table: "columns" must be an object like {"CV (Å)": [1.0, 1.5], "PMF (kcal/mol)": [0.0, 3.2]}, not [1, 2].')):
+            with self.subTest(why):
+                self.assertEqual(self.error({'folder': self.dir, 'tables': [d]}), why)
+        self.put('b.csv', 'State,Note\nR,first\n')
+        self.assertEqual(self.error({'folder': self.dir, 'tables': [{'file': 'b.csv'}]}), 'b.csv holds no table: there are no columns with numbers.')
+        self.assertEqual(self.error(self.at('b.csv')), 'b.csv holds no table: there are no columns with numbers.')
+        self.assertEqual(self.error(self.put('c.xlsx', b'PK\x03\x04')), 'c.xlsx is a workbook. Save the sheet as CSV first.')
+        self.assertEqual(self.error(self.put('c.pdb', 'ATOM 1 2 3\nATOM 2 3 4\n')), 'c.pdb is no output of Gaussian, ORCA, NWChem, Psi4, QUICK or xTB, and no table.')
+
+    def test_numbers_from_python(self):
+        class Array(list):                                      # what numpy and pandas have in common
+            def tolist(self):
+                return list(self)
+
+        class Frame:
+            columns = ['CV (Å)', 'PMF (kcal/mol)']
+            def to_dict(self, how):
+                assert how == 'list'
+                return {'CV (Å)': [1., 2., 3.], 'PMF (kcal/mol)': [0., 18., float('nan')]}
+
+        for columns in ({'CV (Å)': [1, 2, 3], 'PMF (kcal/mol)': [0, 18., None]}, {'CV (Å)': Array([1, 2, 3]), 'PMF (kcal/mol)': Array([0, 18., None])}, Frame()):
+            p = qp.load({'title': 'Mine', 'tables': [{'columns': columns}]})
+            t = p.tables[0]
+            self.assertEqual((t.kind, t.name, t.x.values, t.ys[0].values, t.ys[0].rows), ('line', 'PMF against CV', [1, 2, 3], [0, 18, None], [0, 1]))
+            self.assertEqual(t.ys[0].num(1).src, ('input', 0, 'CV (Å) = 2, PMF (kcal/mol) = 18'))
+        p = qp.run({'tables': [{'columns': {'Ligand': ['A', 'B'], 'ΔG (kcal/mol)': [-8.1, -7.4], 'err': [.2, .3]}}]}, output=self.at('out'), formats=['html'])
+        self.assertEqual((p.tables[0].kind, p.tables[0].ys[0].errors), ('bars', [.2, .3]))
+        text = self.read('out', 'paper.json')
+        self.assertIn('"ΔG (kcal/mol)": [-8.1, -7.4]', text)
+        again = qp.load(self.at('out', 'paper.json'))
+        self.assertEqual(again.tables[0].ys[0].values, [-8.1, -7.4])
+        line = text.split('\n').index(next(x for x in text.split('\n') if '"Ligand"' in x and '[' in x)) + 1
+        self.assertEqual(again.tables[0].ys[0].num(0).src, (self.at('out', 'paper.json'), line, 'Ligand = A, ΔG (kcal/mol) = -8.1, err = 0.2'))
+
+    def test_the_input_that_is_written_gives_the_paper_again(self):
+        self.put('in/pmf.csv', self.WT)
+        self.put('in/kin.csv', 'Kinetics of the variants\nVariant,kcat (s-1),kcat err,Km (mM)\nWT,12.3,0.4,4.1\nH7R,0.4,0.1,8.8\n')
+        self.put('in/e.csv', TablesOfStates.PATH)
+        p = qp.run(self.at('in'), output=self.at('out'), formats=['html', 'csv', 'svg'])
+        self.assertEqual((len(p.sets), [t.name for t in p.tables]), (1, ['Kinetics of the variants', 'PMF against CV']))
+        spec = json.loads(self.read('out', 'paper.json'))
+        self.assertEqual(spec['tables'], [{'name': 'Kinetics of the variants', 'file': 'kin.csv', 'plot': 'bars', 'x': 'Variant', 'y': ['kcat (s-1)', 'Km (mM)'], 'error': ['kcat err', '']},
+                                          {'name': 'PMF against CV', 'file': 'pmf.csv', 'plot': 'line', 'x': 'CV (Å)', 'y': ['PMF (kcal/mol)'], 'error': ['err']}])
+        again = qp.load(self.at('out', 'paper.json'))
+        self.assertEqual((qp.compose(again).html(), again.left), (qp.compose(p).html(), []))
+        spec['sets'] = []
+        spec['tables'] = [dict(spec['tables'][1], y=[{'Free energy': 'PMF (kcal/mol)'}], error=[])]
+        self.put('out/paper.json', json.dumps(spec))
+        again = qp.load(self.at('out', 'paper.json'))
+        self.assertEqual([(y.title, y.errors) for y in again.tables[0].ys], [('Free energy (kcal/mol)', None)])
+        self.assertEqual(([os.path.basename(f) for f in again.idle], again.left), (['e.csv', 'kin.csv'], []))
+        self.assertEqual(json.loads(qp.as_input(again, '.'))['tables'][0]['y'], [{'Free energy (kcal/mol)': 'PMF (kcal/mol)'}])
+
+    def test_curves_of_several_files_share_a_figure(self):
+        """The same quantity along the same coordinate is there to be compared."""
+        self.put('pmf_WT.csv', self.WT)
+        self.put('pmf_H7R.csv', self.H7R)
+        p = qp.load({'files': [self.at('pmf_WT.csv'), self.at('pmf_H7R.csv')]})
+        self.assertEqual([(t.name, [(y.name, y.values[1], y.errors) for y in t.ys]) for t in p.tables], [('PMF against CV', [('WT', 18., [.1, .3, .2]), ('H7R', 21.5, [.1, .3, .2])])])
+        d = qp.compose(p)
+        self.assertIn('For WT, the maximum at 2 Å lies 18.0 kcal/mol above the first point at 1 Å and 20.0 kcal/mol above the last point at 3 Å. For H7R, the maximum', d.text())
+        self.assertIn('>PMF (kcal/mol)<', d.figures[0][0].svg)
+        self.assertEqual([r[:3] for r in [b for b in d.blocks if b[0] == 'tab'][-1][4]], [['Figure 1, Table 1', 'pmf_WT.csv', '2–4'], ['Figure 1, Table 1', 'pmf_H7R.csv', '2–4']])
+        spec = json.loads(qp.as_input(p, '.'))
+        self.assertEqual(spec['tables'], [{'name': 'PMF against CV', 'file': {'WT': 'pmf_WT.csv', 'H7R': 'pmf_H7R.csv'}, 'plot': 'line', 'x': 'CV (Å)', 'y': ['PMF (kcal/mol)'], 'error': ['err']}])
+        again = qp.load(dict(spec, folder=self.dir))
+        self.assertEqual(qp.compose(again).html(), d.html())
+        apart = qp.load({'folder': self.dir, 'tables': [{'file': 'pmf_WT.csv'}, {'file': 'pmf_H7R.csv'}]})
+        self.assertEqual([len(t.ys) for t in apart.tables], [1, 1])
+        self.put('far.csv', 'CV (Å),PMF (kcal/mol)\n101,0.0\n102,8.0\n103,2.0\n')          # another stretch of the axis
+        self.put('rate.csv', 'T (K),k (s-1)\n300,0.1\n310,0.2\n')
+        self.assertEqual([len(t.ys) for t in qp.load(self.dir).tables], [1, 2, 1])
+        for name in ('WT', 'H7R'):
+            self.put('sub/%s/pmf.csv' % name, self.WT)
+        self.assertEqual([y.name for y in qp.load(self.at('sub')).tables[0].ys], ['H7R', 'WT'])
+        self.assertEqual([y.name for y in qp.load({'folder': self.dir, 'tables': [{'file': 'pmf_*.csv'}]}).tables[0].ys], ['H7R', 'WT'])
+
+    def test_tables_next_to_outputs(self):
+        """A folder of calculations often holds tables of other things: they are named, but not used until somebody asks."""
+        gau(self.at('a.log'), -158., '# opt freq b3lyp/6-31g(d)', chain(180), ZPE=.13, dH=.14, dG=.1, freqs=(300., 1500.))
+        self.put('pmf.csv', self.WT)
+        self.put('more.dat', '1 2\n2 3\n')
+        p = qp.load(self.dir)
+        self.assertEqual((len(p.sets), p.tables, p.left, p.idle), (1, [], [], [self.at('pmf.csv')]))
+        self.assertIn('Tables that were not used: pmf.csv. Name them in "files" to see them.', qp.report(p))
+        self.assertNotIn('pmf.csv', qp.compose(p).text())
+        p = qp.load({'folder': self.dir, 'files': 'pmf.csv'})
+        self.assertEqual((len(p.sets), len(p.tables), p.left, p.idle), (1, 1, [], []))
+        p = qp.load({'folder': self.dir, 'tables': [{'file': 'more.dat'}]})
+        self.assertEqual((len(p.sets), [t.name for t in p.tables]), (1, ['more']))
+
+    def test_a_folder_of_tables(self):
+        for k in range(30):
+            self.put('t%d.csv' % k, 'a%d,b\n1,2\n2,3\n' % k)
+        p = qp.load(self.dir)
+        self.assertEqual((len(p.tables), len(p.idle), p.left), (12, 18, []))
+        self.assertEqual(len(qp.load({'folder': self.dir, 'files': '*.csv'}).tables), 30)
+        for k in range(30):
+            os.remove(self.at('t%d.csv' % k))
+        self.put('pmf.dat', '#Coor Free +/-\n1.0 0.0 0.1\n1.5 2.0 0.1\n')            # nothing else in there
+        self.put('notes.txt', 'one two three\n')
+        p = qp.load(self.dir)
+        self.assertEqual(([t.name for t in p.tables], p.left), (['Free against Coor'], []))
+        self.assertEqual(self.error({'folder': self.dir, 'exclude': '*.dat'}), 'No finished calculation found in %s. Left out: pmf.dat (excluded by the input)' % self.dir)
+        os.remove(self.at('pmf.dat'))
+        self.assertEqual(self.error(self.dir), 'notes.txt holds no table: there are no columns with numbers.')
+
+    def test_what_is_written(self):
+        self.put('pmf.csv', TablesOfValues.PMF)
+        self.put('kin.csv', 'Variant,kcat (s-1),err\nWT,12.3,0.4\nH7R,0.4,0.1\n')
+        self.put('md.csv', 'Time (ns),RMSD (nm)\n0,0.10\n1,0.20\n2,0.30\n')
+        old = os.getcwd()
+        self.addCleanup(os.chdir, old)
+        os.chdir(self.dir)
+        p = qp.run('pmf.csv', formats=['csv', 'html', 'svg'])
+        self.assertEqual(sorted(os.listdir('pmf_paper')), ['figures', 'numbers.csv', 'paper.html', 'paper.json'])
+        p = qp.load({'files': ['pmf.csv', 'kin.csv', 'md.csv']})
+        rows = [r[:7] for r in qp.numbers(p)]
+        self.assertEqual(rows[1:], [
+            ['PMF against CV', 'minimum at 1.50 Å', 'PMF', '0.0', 'kcal/mol', 'pmf.csv', 12], ['PMF against CV', 'maximum at 2.25 Å', 'PMF', '18.0', 'kcal/mol', 'pmf.csv', 27],
+            ['PMF against CV', 'minimum at 3.00 Å', 'PMF', '-2.5', 'kcal/mol', 'pmf.csv', 42],
+            ['kcat by Variant', 'WT', 'kcat', '12.3', 's⁻¹', 'kin.csv', 2], ['kcat by Variant', 'H7R', 'kcat', '0.4', 's⁻¹', 'kin.csv', 3],
+            ['RMSD against Time', 'mean', 'RMSD', '0.200000', 'nm', '', ''], ['RMSD against Time', 'standard deviation', 'RMSD', '0.100000', 'nm', '', ''],
+            ['RMSD against Time', 'lowest', 'RMSD', '0.1', 'nm', 'md.csv', 2], ['RMSD against Time', 'highest', 'RMSD', '0.3', 'nm', 'md.csv', 4]])
+        said = qp.report(p)
+        self.assertIn('PMF against CV: 51 values\n           CV (Å)  PMF (kcal/mol)\n  Minimum    1.50       0.0 ± 0.3\n  Maximum    2.25      18.0 ± 0.6\n  Minimum    3.00      −2.5 ± 0.9\n'
+                      'kcat by Variant: two values\n  Variant  kcat (s⁻¹)\n  WT       12.3 ± 0.4\n  H7R       0.4 ± 0.1\nRMSD against Time: three values\n  nm    Mean  Standard deviation  Lowest  Highest\n  RMSD  0.20', said)
+
+    def test_rows_and_cells_that_cannot_be_used(self):
+        p = qp.load(self.put('a.csv', 'Variant,kcat (s-1)\nWT,12.3\nH7R,<0.1\nS67T,n/a\nK98A,5.0\n'))
+        self.assertEqual(p.tables[0].checks, ['a.csv, line 3: "<0.1" in the column "kcat (s-1)" is no number, so it was left out.'])
+
+    def test_text_about_the_methods(self):
+        p = qp.load(self.put('a.csv', self.WT), methods='Umbrella sampling was used.\n\nWHAM came next.')
+        text = qp.compose(p).text()
+        self.assertIn('Computational methods\nUmbrella sampling was used.\nWHAM came next.\nResults', text)
+        self.assertEqual(json.loads(qp.as_input(p, '.'))['methods'], 'Umbrella sampling was used.\n\nWHAM came next.')
+
+    def test_from_the_command_line(self):
+        self.put('a.csv', 'n,time (ns),d (Å),e (Å)\n1,0.5,3.0,4\n2,1.0,2.5,5\n')
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(qp.main([self.at('a.csv'), '-x', 'time', '-y', 'e', '-y', '3', '--plot', 'points', '-o', self.at('out'), '--formats', 'html']), 0)
+        self.assertIn('e and d against time: two values, two curves', out.getvalue())
+        self.assertEqual(json.loads(self.read('out', 'paper.json'))['tables'], [{'name': 'e and d against time', 'file': 'a.csv', 'plot': 'points', 'x': 'time (ns)', 'y': ['e (Å)', 'd (Å)']}])
+
+
 class FiguresOfTables(WithTables):
     """Curves, points and values by name."""
 
