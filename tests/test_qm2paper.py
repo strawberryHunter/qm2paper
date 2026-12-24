@@ -3441,6 +3441,13 @@ class TablesOfValues(WithTables):
             t = self.one('Name,%s\n%s\n' % (head, '\n'.join('a%d,%s' % x for x in enumerate(cells))))
             self.assertEqual([t.ys[0].text(k) for k in range(len(cells))], want.split('_' if '_' in want else ' '), head + str(cells))
 
+    def test_an_error_has_the_decimals_of_its_value(self):
+        p = qp.load(self.put('k.csv', 'Variant,kcat (s-1),err\nWT,12.3,0.4\nE155Q,0.02,0.01\nK98A,0.02,0.004\nS67T,1200000,30000\nH7R,5,0\n'))
+        rows = [b for b in qp.compose(p).blocks if b[0] == 'tab'][0][4]
+        self.assertEqual([qp.plain(r[1]) for r in rows], ['12.3 ± 0.4', '0.02 ± 0.01', '0.020 ± 0.004', '(1.20 ± 0.03) × 10⁶', '5 ± 0'])
+        p = qp.load(self.put('p.csv', 'CV (Å),PMF (kcal/mol),err\n1.0,0.0000,0.0312\n2.0,17.8312,0.2900\n3.0,-2.4133,0.0411\n'))
+        self.assertEqual([qp.plain(r[-1]) for r in [b for b in qp.compose(p).blocks if b[0] == 'tab'][0][4]], ['0.00 ± 0.03', '17.8 ± 0.3', '−2.41 ± 0.04'])
+
     def test_calculated_against_measured(self):
         """Two columns that are the same quantity from two sources are compared, though the table also has names."""
         rows = ''.join('L%d,%.1f,%.1f\n' % (k, -9 + k, -9.3 + 1.1 * k) for k in range(5))
@@ -3613,6 +3620,10 @@ class TablesInTheInput(WithTables):
             ['RMSD against Time', 'mean', 'RMSD', '0.200000', 'nm', '', ''], ['RMSD against Time', 'standard deviation', 'RMSD', '0.100000', 'nm', '', ''],
             ['RMSD against Time', 'lowest', 'RMSD', '0.1', 'nm', 'md.csv', 2], ['RMSD against Time', 'highest', 'RMSD', '0.3', 'nm', 'md.csv', 4]])
         said = qp.report(p)
+        self.put('many.csv', 'Name,E (kcal/mol)\n' + ''.join('A%d,1.0\n' % k for k in range(40)))
+        self.assertTrue(qp.report(qp.load('many.csv')).endswith('  A14            1.0\n  and 25 more rows'), qp.report(qp.load('many.csv')))
+        self.put('many.csv', 'Name,E (kcal/mol)\n' + ''.join('A%d,1.0\n' % k for k in range(17)))
+        self.assertTrue(qp.report(qp.load('many.csv')).endswith('  A16            1.0'))
         self.assertIn('PMF against CV: 51 values\n           CV (Å)  PMF (kcal/mol)\n  Minimum    1.50       0.0 ± 0.3\n  Maximum    2.25      18.0 ± 0.6\n  Minimum    3.00      −2.5 ± 0.9\n'
                       'kcat by Variant: two values\n  Variant  kcat (s⁻¹)\n  WT       12.3 ± 0.4\n  H7R       0.4 ± 0.1\nRMSD against Time: three values\n  nm    Mean  Standard deviation  Lowest  Highest\n  RMSD  0.20', said)
 
@@ -3743,6 +3754,21 @@ class FiguresOfTables(WithTables):
         f = self.draw('Variant,k (s-1)\nWT,0.0000123\nH7R,0.0000041\n')
         for word in ('>12.3<', '>4.1<', '>k (10⁻⁶ s⁻¹)<'):
             self.assertIn(word, qp.clean(f))
+
+    def test_a_few_words_above_a_wide_figure_are_not_divided(self):
+        """Three lines in two columns look like a mistake."""
+        page = qp.compose(qp.load(self.put('a.csv', 'Time (ns),RMSD (nm),T (K)\n' + ''.join('%d,%.2f,%d\n' % (k, .2 + k % 3 / 10, 300 + k % 5) for k in range(60))))).html()
+        self.assertRegex(page, r'</div><div class="cols one">\s*<h2>Results</h2>\s*<p>[^\n]*</p>\s*</div>\s*<figure class="wide">')
+        self.assertIn('.one{column-count:1}', page)
+        long_ = qp.compose(qp.load(self.at('a.csv'), introduction='Many words. ' * 40)).html()
+        self.assertNotIn('class="cols one"', long_)
+
+    def test_long_lists_of_few_columns_share_the_page(self):
+        names = ''.join('A%d,%.1f\n' % (k, k / 7) for k in range(60))
+        page = qp.compose(qp.load(self.put('a.csv', 'Name,E (kcal/mol)\n' + names))).html()
+        self.assertRegex(page, r'<div class="cols"><div class="tab long"><p class="cap"><b>Table S1\.</b>.*</table></div></div>\s*<div class="tab"><p class="cap"><b>Table S2\.')
+        page = qp.compose(qp.load(self.put('a.csv', 'Name,' + ','.join('E%d (kcal/mol)' % k for k in range(6)) + '\n' + ''.join('A%d%s\n' % (k, ',%.1f' % (k / 7) * 6) for k in range(60))))).html()
+        self.assertRegex(page, r'</h1>\s*<div class="tab long"><p class="cap"><b>Table S1\.')
 
     def test_many_names(self):
         f = self.draw('Residue,ΔE (kcal/mol)\n' + ''.join('%s%d,%.2f\n' % ('ARND'[k % 4], k + 5, 3 * math.sin(k) ** 5 - 7 * (k == 60)) for k in range(200)))

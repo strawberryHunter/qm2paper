@@ -1678,6 +1678,19 @@ class Column:
         whole = not re.search(r'[.,]\d', self.cells[k])
         return self.show(self.values[k], min(3, max(1, len(typed.rstrip('0') if whole else typed))))
 
+    def full(self, k, mark):
+        """The same with its error, in the decimals of the number, but so many that the error does not vanish: 12.3 ± 0.4, (1.20 ± 0.03) × 10⁶"""
+        number_, e = self.text(k), self.errors[k] if self.errors else None
+        if e is None:
+            return mark(self.num(k), number_)
+        value, times, power = number_.partition(' × 10')
+        size = 10. ** math.floor(math.log10(abs(self.values[k])) + 1e-12) if times else 1.
+        n = few = len(value.partition('.')[2])
+        while e and n < 12 and not float('%.*f' % (n, e / size)):
+            n += 1
+        out = '%s ± %s' % (mark(self.num(k), value if n == few else show(self.values[k] / size, n)), show(e / size, n))
+        return '(%s)%s%s' % (out, times, power) if times else out
+
 
 class Sheet:
     """A table in a file, with the line that every row stands in."""
@@ -5129,8 +5142,7 @@ def summary(t, mark):
         rows = []
         for y, turns in zip(t.ys, t.turns):
             for n, x in enumerate(turns):
-                e = y.errors[x.row] if y.errors else None
-                rows.append(['' if n else name(y)] * many + [x.word, mark(y.x.num(x.row), y.x.text(x.row)), mark(y.num(x.row), y.text(x.row)) + (' ± ' + y.show(e) if e is not None else '')])
+                rows.append(['' if n else name(y)] * many + [x.word, mark(y.x.num(x.row), y.x.text(x.row)), y.full(x.row, mark)])
         if not rows:
             return None
         noisy = [y for y in t.ys if sum((a - b) * (b - c) < 0 for a, b, c in zip(*[[y.values[k] for k in y.rows][i:] for i in range(3)])) > sum(x.word in ('Maximum', 'Minimum') for x in turning_points(y))]
@@ -5161,13 +5173,9 @@ def value_table(t, mark, lines=False):
     first = [c for c in words_ if c.at < t.x.at and t.x.values]
     rest = [c for c in words_ if c not in first]
 
-    def cell(y, k):
-        e = y.errors[k] if y.errors else None
-        return '' if y.values[k] is None else mark(y.num(k), y.text(k)) + (' ± ' + y.show(e) if e is not None else '')
-
     head = [c.name for c in first] + [t.x.title] + [y.title for y in t.ys] + [c.name for c in rest] + ['Line'] * lines
     x = lambda k: mark(t.x.num(k), t.x.text(k)) if t.x.values and t.x.values[k] is not None and t.kind in ('line', 'points') else t.x.cells[k]
-    return head, [[c.cells[k] for c in first] + [x(k)] + [cell(y, k) for y in t.ys] + [c.cells[k] for c in rest] + [str(sheet.at[k])] * lines for k in rows]
+    return head, [[c.cells[k] for c in first] + [x(k)] + ['' if y.values[k] is None else y.full(k, mark) for y in t.ys] + [c.cells[k] for c in rest] + [str(sheet.at[k])] * lines for k in rows]
 
 
 def plot_results(d, t, many):
@@ -5420,7 +5428,7 @@ h3{font-size:9.2pt;margin:8pt 0 2pt;break-after:avoid}
 .affiliation{font-size:8.6pt;color:var(--grey);margin:0 0 4pt}
 .abstract{margin:9pt 0 14pt;padding:7pt 0 8pt;border:solid var(--hair);border-width:.75pt 0}
 .abstract b{font-family:Arial,Helvetica,"Liberation Sans",sans-serif;font-size:8.6pt;margin-right:5pt}
-.cols{column-count:2;column-gap:7mm}
+.cols{column-count:2;column-gap:7mm}.one{column-count:1}
 .cols>:first-child{margin-top:0}.wide+.cols{margin-top:14pt} /* the second column begins without a margin */
 p{margin:0 0 5pt;text-align:justify;hyphens:auto;orphans:2;widows:2}
 sup,sub{font-size:72%;line-height:0}
@@ -5544,11 +5552,13 @@ def table_html(b):
 
 
 def render_html(d):
-    out, title, columns = [], next(b[1] for b in d.blocks if b[0] == 'title'), False
+    out, title, columns, top, words = [], next(b[1] for b in d.blocks if b[0] == 'title'), False, 0, 0          # top, words: where the columns begin, and how much is in them
     for b in d.blocks:
         k = b[0]
         across = columns and (k == 'fig' and b[2].wide or k == 'tab' and b[6])
         if across:                                              # a pause of the columns: Safari draws twice what follows a "column-span"
+            if words < 400:                                     # two or three lines are not worth two columns
+                out[top] = out[top].replace('<div class="cols">', '<div class="cols one">')
             out.append('</div>')
         if k == 'title':
             out.append('<h1>%s</h1>' % rich(b[1]))
@@ -5556,7 +5566,7 @@ def render_html(d):
             out.append('<p class="%s">%s</p>' % (k, rich(b[1])))
         elif k == 'abstract':
             out.append('<div class="abstract"><b>Abstract</b>%s</div><div class="cols">' % rich(b[1]))
-            columns = True
+            columns, top, words = True, len(out) - 1, 0
         elif k == 'si':
             out.append('</div><section class="si"><h1>%s</h1>' % rich(b[1]))
             columns = False
@@ -5569,7 +5579,7 @@ def render_html(d):
         elif k == 'fig':
             out.append('<figure%s>%s<figcaption><b>Figure %s.</b> %s</figcaption></figure>' % (' class="wide"' * b[2].wide, b[2].svg, b[1], rich(b[3])))
         elif k == 'tab':
-            out.append(table_html(b))
+            out.append('<div class="cols">%s</div>' % table_html(b) if not columns and not b[6] and len(b[4]) > LONG and len(b[3]) < 5 else table_html(b))
         elif k == 'refs':
             out.append('<ol>%s</ol>' % ''.join('<li id="r%d">%s</li>' % (n, re.sub(r'(https://doi\.org/\S+)', r'<a href="\1" target="_blank" rel="noopener">\1</a>', rich(x))) for n, x in enumerate(b[1], 1)))
         elif k == 'xyz':
@@ -5578,8 +5588,10 @@ def render_html(d):
                 lines = ['\t'.join([a[0]] + [place(x) for x in a[1:]]) + '\n' for a in atoms]
                 out[-1] += '<pre><span><b>%s</b>%s</span>%s%s</pre>' % (html.escape(name), ''.join(lines[:3]), ''.join(lines[3:-1]), ''.join('<span>%s</span>' % x for x in lines[3:][-1:]))
             out[-1] += '</div>'
+        words += len(plain(b[1])) if k in ('p', 'h1', 'h2') else 400 * (k != 'abstract')
         if across:
             out.append('<div class="cols">')
+            top, words = len(out) - 1, 0
     out.append('</div>' if columns else '</section>')
     sources = json.dumps(source_list(d), ensure_ascii=False).replace('</', '<\\/')
     return ('<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -6849,9 +6861,10 @@ def report(p):
         out.append('%s: %s' % (t.name, count(max(len(y.rows) for y in t.ys), 'value')) + (', %s' % count(len(t.ys), 'column' if t.kind in ('bars', 'none') else 'curve') if len(t.ys) > 1 else ''))
         rows = [[unmarked(small(x)) for x in r] for r in [head] + rows]
         wide = [max(text_columns(r[k]) for r in rows) for k in range(len(head))]
-        for r in rows[:16]:
+        cut_ = 16 if len(rows) > 18 else 18
+        for r in rows[:cut_]:
             out.append('  ' + '  '.join(x + ' ' * (w - text_columns(x)) if n == 0 or is_text([y[n] for y in rows[1:]]) else ' ' * (w - text_columns(x)) + x for n, (x, w) in enumerate(zip(r, wide))).rstrip())
-        out += ['  and %d more rows' % (len(rows) - 16)] * (len(rows) > 16)
+        out += ['  and %d more rows' % (len(rows) - cut_)] * (len(rows) > cut_)
     checks = to_check(p)
     if checks:
         out += ['', 'To check'] + ['  - ' + c for c in checks]
