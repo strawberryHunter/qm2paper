@@ -131,6 +131,20 @@ class Clicks:
         self.becomes(self.values, list(values))
         self.paper()
 
+    PMF, KIN = base.Interface.PMF, base.Interface.KIN
+
+    def write(self, name, text):
+        os.makedirs(os.path.dirname(self.at(name)), exist_ok=True)
+        with open(self.at(name), 'w', encoding='utf-8') as f:
+            f.write(text)
+
+    def figures(self):
+        return self.page.eval_on_selector_all('[data-key^=figure]', 'all => all.map(x => x.value)')
+
+    def drawn(self, words):
+        """Wait until the first figure says it."""
+        self.becomes(lambda: words in self.paper().eval_on_selector('figure svg', 'e => [...e.querySelectorAll("text")].map(x => x.textContent).join(" | ")'), True)
+
     # ---- the way to the paper
 
     def test_from_the_list_of_folders_to_the_paper(self):
@@ -138,8 +152,9 @@ class Clicks:
         os.makedirs(self.at('empty'))
         with open(self.at('numbers.json'), 'w', encoding='utf-8') as f:
             json.dump({'energy': 'G', 'states': {'A': 0, 'TS': 21.5, 'B': -3}}, f)
+        self.write('pmf.csv', self.PMF)
         page, inside = self.start(), lambda: page.eval_on_selector_all('.list button', 'all => all.map(x => x.innerText.replace(/\\s+/g, " ").trim())')
-        self.becomes(inside, ['Up', 'empty', 'P 2', 'R 3', 'TS 2', 'numbers.json'])
+        self.becomes(inside, ['Up', 'empty', 'P 2', 'R 3', 'TS 2', 'numbers.json', 'pmf.csv'])
         self.assertEqual(os.path.realpath(page.input_value('aside form input')), os.path.realpath(self.dir))
         self.picture('start')
         page.click('.list button:has-text("empty")')
@@ -147,7 +162,7 @@ class Clicks:
         page.click('.foot button')
         self.becomes(lambda: page.inner_text('#wrong').endswith('is empty.'), True)
         page.click('.list button:has-text("Up")')
-        self.becomes(lambda: len(inside()), 6)
+        self.becomes(lambda: len(inside()), 7)
         page.fill('aside form input', self.at('nowhere'))
         page.press('aside form input', 'Enter')
         self.becomes(lambda: page.inner_text('aside .wrong').startswith('Folder not found'), True)
@@ -157,7 +172,10 @@ class Clicks:
         page.click('.list button:has-text("numbers.json")')
         self.opened(('A', 'TS', 'B'), ('0.0', '21.5', '−3.0'))
         page.click('#again')
-        self.becomes(lambda: len(inside()), 6)
+        page.click('.list button:has-text("pmf.csv")')
+        self.becomes(self.figures, ['PMF against CV'])
+        page.click('#again')
+        self.becomes(lambda: len(inside()), 7)
         page.click('.foot button')
         self.opened()
         self.assertEqual(os.path.realpath(page.inner_text('#where')), os.path.realpath(self.dir))
@@ -231,7 +249,11 @@ class Clicks:
         self.becomes(self.names, ['C4H2'])                                      # 'opt' says nothing
         page.click('#again')
         page.set_input_files('#filesinput', self.at('notes.txt'))
-        self.becomes(lambda: page.inner_text('#wrong').startswith('None of these files is an output'), True)
+        self.becomes(lambda: page.inner_text('#wrong'), 'notes.txt holds no table: there are no columns with numbers.')
+        with open(self.at('notes.pdf'), 'w', encoding='utf-8') as f:
+            f.write('nothing\n')
+        page.set_input_files('#filesinput', self.at('notes.pdf'))
+        self.becomes(lambda: page.inner_text('#wrong').startswith('None of these files is a table or an output'), True)
         for text, wanted in (('{"energy": "G", "states": {"A": 0, "TS": 9, "B": 1}}', None), ('{"states": ', 'is not valid JSON')):
             with open(self.at('input.json'), 'w', encoding='utf-8') as f:
                 f.write(text)
@@ -254,8 +276,8 @@ class Clicks:
         self.becomes(self.names, ['second'])
         self.assertEqual(self.paper().evaluate('scrollY'), 0)                   # another paper is read from the top
         self.paper().evaluate('scrollTo(0, 300)')
-        page.evaluate(drop, ['third.txt', 'nothing', '#stage iframe'])
-        self.becomes(lambda: page.inner_text('#wrong').startswith('None of these files is an output'), True)
+        page.evaluate(drop, ['third.pdf', 'nothing', '#stage iframe'])
+        self.becomes(lambda: page.inner_text('#wrong').startswith('None of these files is a table or an output'), True)
         self.assertEqual((self.names(), self.paper().evaluate('scrollY')), (['second'], 300))
         self.assertFalse(page.evaluate('document.body.classList.contains("over")'))
 
@@ -332,7 +354,7 @@ class Clicks:
             f.write('{"folder": "nowhere at all"}')
         with open(self.at('notes.txt'), 'w', encoding='utf-8') as f:
             f.write('nothing\n')
-        for file, words in (('notes.txt', 'None of these files'), ('stopped.log', 'No finished calculation found in outputs.'), ('broken.json', 'Folder not found')):
+        for file, words in (('notes.txt', 'notes.txt holds no table'), ('stopped.log', 'No finished calculation found in outputs.'), ('broken.json', 'Folder not found')):
             page.set_input_files('#filesinput', self.at(file))
             self.becomes(lambda: words in page.inner_text('#wrong'), True)
             self.assertFalse(page.is_visible('#empty'))
@@ -835,6 +857,150 @@ class Clicks:
                 self.put_back(name + ', ' + label, ['R', 'TS', 'P'] + back if first else back + ['R', 'TS', 'P'])
             self.becomes(self.values, ['0.0', '18.8', '−6.3', '26.3', '78.8', '0.0'])
         self.says('In water')
+
+    # ---- figures from tables
+
+    def test_what_a_table_is_drawn_like(self):
+        self.write('kin.csv', self.KIN)
+        self.write('pmf.csv', self.PMF)
+        page = self.start('--gui', self.dir)
+        self.becomes(self.figures, ['kcat and Km by Variant', 'PMF against CV'])
+        self.becomes(self.names, ['kcat (s⁻¹)', 'Km (mM)', 'PMF (kcal/mol)'])
+        self.picture('two')
+        page.fill('[data-key=figure1]', 'The barrier')
+        self.says('Figure 2. The barrier')
+        self.assertEqual(page.evaluate('document.activeElement.value'), 'The barrier')
+        name = page.locator('.row input').nth(2)
+        name.fill('Free energy')
+        self.says('Free energy against CV')
+        self.assertEqual(page.evaluate('document.activeElement.value'), 'Free energy')
+        name.press('Enter')
+        self.becomes(self.names, ['kcat (s⁻¹)', 'Km (mM)', 'Free energy (kcal/mol)'])          # the unit is still that of the column
+        page.fill('[data-key=xname1]', 'ξ (nm)')
+        self.says('Free energy against ξ for three values from 1 to 3 nm')
+        self.assertEqual(page.eval_on_selector_all('[data-key=kind0] option', 'all => all.map(x => x.textContent)'), ['Values', 'Table'])
+        page.select_option('[data-key=kind1]', 'bars')
+        self.says('Figure 2 and Table 2 show Free energy by ξ')
+        page.select_option('[data-key=kind1]', 'line')
+        self.says('Free energy against ξ for three values from 1 to 3 nm')
+        page.select_option('[data-key=x0]', label='Km (mM)')                    # numbers against numbers are another kind of figure
+        self.becomes(self.names, ['kcat (s⁻¹)', 'Free energy (kcal/mol)'])
+        self.says('Figure 1 shows kcat against Km')
+        page.select_option('[data-key=x0]', label='kcat (s⁻¹)')                 # the two change places
+        self.becomes(self.names, ['Km (mM)', 'Free energy (kcal/mol)'])
+        self.says('Figure 1 shows Km against kcat')
+        page.select_option('[data-key=x0]', label='Variant')
+        self.says('Figure 1 and Table 1 show Km by Variant')
+        page.select_option('[data-key=add0]', label='kcat (s⁻¹)')
+        self.becomes(self.names, ['Km (mM)', 'kcat (s⁻¹)', 'Free energy (kcal/mol)'])
+        self.says('12.3 ± 0.4')                                 # with its error
+        page.locator('.row input').first.press('Alt+ArrowDown')
+        self.becomes(self.names, ['kcat (s⁻¹)', 'Km (mM)', 'Free energy (kcal/mol)'])
+        self.says('kcat and Km by Variant')
+        self.picture('changed')
+        page.reload()
+        self.becomes(self.figures, ['kcat and Km by Variant', 'The barrier'])
+        self.becomes(self.names, ['kcat (s⁻¹)', 'Km (mM)', 'Free energy (kcal/mol)'])
+
+    def test_a_figure_that_is_left_out(self):
+        self.write('kin.csv', self.KIN)
+        self.write('pmf.csv', self.PMF)
+        page = self.start('--gui', self.dir)
+        self.becomes(self.figures, ['kcat and Km by Variant', 'PMF against CV'])
+        self.paper()
+        page.locator('section:has([data-key=figure0]) .head button').click()
+        self.becomes(self.figures, ['PMF against CV'])
+        self.assertNotIn('Variant', self.text())
+        page.reload()
+        self.becomes(self.figures, ['PMF against CV'])
+        self.paper()
+        page.click('.item:has(b:text-is("kcat and Km by Variant")) button')
+        self.becomes(self.figures, ['kcat and Km by Variant', 'PMF against CV'])
+        self.says('Figure 1 and Table 1 show kcat and Km by Variant')
+        self.leave_out(1, ['kcat (s⁻¹)', 'PMF (kcal/mol)'])
+        self.becomes(lambda: page.locator('.row button').count(), 0)            # the last column stays
+        self.assertEqual(page.eval_on_selector_all('[data-key=add0] option', 'all => all.map(x => x.textContent)'), ['Choose', 'kcat err', 'Km (mM)'])
+
+    def test_curves_of_several_files(self):
+        for name, top in (('WT', '18.0'), ('H7R', '21.5')):
+            self.write('pmf_%s.csv' % name, self.PMF.replace('18.0', top))
+        page = self.start('--gui', self.dir)
+        self.becomes(self.figures, ['PMF against CV'])
+        self.becomes(self.names, ['H7R', 'WT'])
+        page.locator('.row input').first.press('Alt+ArrowDown')
+        self.becomes(self.names, ['WT', 'H7R'])
+        self.says('For WT, the maximum at 2 Å lies 18.0 kcal/mol')
+        page.locator('.row input').first.fill('wild type')
+        self.drawn('wild type')
+        self.assertEqual(page.evaluate('document.activeElement.value'), 'wild type')
+        page.fill('[data-key=axis0]', 'Free energy')
+        self.drawn('Free energy (kcal/mol)')
+        self.picture('several')
+        self.leave_out(1, ['PMF (kcal/mol)'])
+        self.assertEqual(page.locator('.item').all_inner_texts(), ['pmf_H7R.csv\nAdd\na table'])
+        page.select_option('[data-key=add0]', label='pmf_H7R.csv')
+        self.becomes(self.names, ['WT', 'H7R'])
+        self.becomes(lambda: page.locator('.item').count(), 0)
+
+    def test_tables_that_wait_next_to_outputs(self):
+        self.reaction()
+        self.write('pmf.csv', self.PMF)
+        page = self.start('--gui', self.dir)
+        self.opened()
+        page.click('.item:has(b:text-is("pmf.csv")) button')
+        self.becomes(self.figures, ['PMF against CV'])
+        self.becomes(self.names, ['R', 'TS', 'P', 'PMF (kcal/mol)'])
+        self.says('PMF against CV')
+        self.leave_out(1, ['R', 'P', 'PMF (kcal/mol)'])
+        self.put_back('TS', ['R', 'TS', 'P', 'PMF (kcal/mol)'])
+
+    def test_tables_from_this_computer(self):
+        self.write('pmf.csv', self.PMF)
+        self.write('kin.csv', self.KIN)
+        self.write('book.xls', 'PK')
+        self.write('all/a.csv', self.PMF)
+        self.write('all/b.dat', '1 2\n2 3\n')
+        gau(self.at('R.log'), -158., '# opt b3lyp/6-31g(d)', chain(180))
+        page = self.start(cwd=self.at('all'))
+        page.set_input_files('#filesinput', [self.at('pmf.csv'), self.at('kin.csv')])
+        self.becomes(self.figures, ['kcat and Km by Variant', 'PMF against CV'])
+        self.assertEqual(page.inner_text('#where'), 'tables')
+        name, data = self.saved('#docx')
+        self.assertEqual(name, 'tables.docx')
+        page.set_input_files('#filesinput', [self.at('pmf.csv'), self.at('R.log')])              # both were asked for
+        self.becomes(lambda: (self.figures(), self.names()), (['PMF against CV'], ['R', 'PMF (kcal/mol)']))
+        page.set_input_files('#filesinput', self.at('pmf.csv'))
+        self.becomes(lambda: page.inner_text('#where'), 'pmf')
+        page.set_input_files('#filesinput', self.at('book.xls'))
+        self.becomes(lambda: page.inner_text('#wrong'), 'book.xls is a workbook. Save the sheet as CSV first, or copy its cells and paste them here.')
+        with page.expect_file_chooser() as chooser:
+            page.evaluate('document.getElementById("folderinput").click()')
+        chooser.value.set_files(self.at('all'))
+        self.becomes(lambda: (page.inner_text('#where'), self.figures()), ('all', ['PMF against CV']))
+
+    def test_pasted_cells(self):
+        """Copied in a spreadsheet, pasted with the keys: nothing needs to be saved as a file."""
+        page = self.start(cwd=self.dir)
+        page.wait_for_selector('.foot button')
+
+        def paste(text, where):
+            page.evaluate("t => { const a = document.createElement('textarea'); a.id = 'cells'; document.body.append(a); a.value = t; a.select() }", text)
+            page.keyboard.press('ControlOrMeta+c')
+            page.evaluate("document.getElementById('cells').remove()")
+            where.evaluate('focus()')
+            page.keyboard.press('ControlOrMeta+v')
+        paste(self.PMF.replace(',', '\t'), page)
+        self.becomes(self.figures, ['PMF against CV'])
+        self.says('The maximum at 2 Å lies 18.0 kcal/mol')
+        self.assertEqual(page.inner_text('#where'), 'table')
+        paste(self.KIN.replace(',', '\t'), self.paper())        # the keys go to the paper after a click on it
+        self.becomes(self.figures, ['kcat and Km by Variant'])
+        paste('only words', page)
+        paste('12.5', page)
+        page.focus('[data-key=authors]')
+        page.keyboard.press('ControlOrMeta+v')
+        self.becomes(lambda: page.input_value('[data-key=authors]'), '12.5')
+        self.assertEqual((self.figures(), page.is_visible('#wrong')), (['kcat and Km by Variant'], False))
 
     # ---- the paper
 

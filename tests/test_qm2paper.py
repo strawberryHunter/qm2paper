@@ -2115,7 +2115,7 @@ class Json(Folder):
         self.assertIn('"numbers_in"', str(e.exception))
 
     def test_a_folder_without_outputs(self):
-        for n, want in ((1, 'The one file in %s is not an output of Gaussian, ORCA, NWChem, Psi4, QUICK or xTB.'), (2, 'None of the 2 files in %s is an output of Gaussian, ORCA, NWChem, Psi4, QUICK or xTB.')):
+        for n, want in ((1, 'The one file in %s is neither a table nor an output of Gaussian, ORCA, NWChem, Psi4, QUICK or xTB.'), (2, 'None of the 2 files in %s is a table or an output of Gaussian, ORCA, NWChem, Psi4, QUICK or xTB.')):
             with open(self.at('%d.txt' % n), 'w', encoding='utf-8') as f:
                 f.write('some notes')
             with self.assertRaises(qp.InputError) as e:
@@ -3555,6 +3555,7 @@ class TablesInTheInput(WithTables):
         p = qp.load({'files': [self.at('pmf_WT.csv'), self.at('pmf_H7R.csv')]})
         self.assertEqual([(t.name, [(y.name, y.values[1], y.errors) for y in t.ys]) for t in p.tables], [('PMF against CV', [('WT', 18., [.1, .3, .2]), ('H7R', 21.5, [.1, .3, .2])])])
         d = qp.compose(p)
+        self.assertIn('Figure 1 shows PMF against CV for WT and H7R, three values each from 1 to 3 Å. For WT', d.text())
         self.assertIn('For WT, the maximum at 2 Å lies 18.0 kcal/mol above the first point at 1 Å and 20.0 kcal/mol above the last point at 3 Å. For H7R, the maximum', d.text())
         self.assertIn('>PMF (kcal/mol)<', d.figures[0][0].svg)
         self.assertEqual([r[:3] for r in [b for b in d.blocks if b[0] == 'tab'][-1][4]], [['Figure 1, Table 1', 'pmf_WT.csv', '2–4'], ['Figure 1, Table 1', 'pmf_H7R.csv', '2–4']])
@@ -3600,7 +3601,8 @@ class TablesInTheInput(WithTables):
         self.assertEqual(([t.name for t in p.tables], p.left), (['Free against Coor'], []))
         self.assertEqual(self.error({'folder': self.dir, 'exclude': '*.dat'}), 'No finished calculation found in %s. Left out: pmf.dat (excluded by the input)' % self.dir)
         os.remove(self.at('pmf.dat'))
-        self.assertEqual(self.error(self.dir), 'notes.txt holds no table: there are no columns with numbers.')
+        self.assertEqual(self.error(self.dir), 'The one file in %s is neither a table nor an output of Gaussian, ORCA, NWChem, Psi4, QUICK or xTB.' % self.dir)
+        self.assertEqual(self.error(self.at('notes.txt')), 'notes.txt holds no table: there are no columns with numbers.')
 
     def test_what_is_written(self):
         self.put('pmf.csv', TablesOfValues.PMF)
@@ -4310,7 +4312,7 @@ class Interface(Reaction, WithTables):
         self.assertEqual(([c['label'] for c in got['tables'][0]['curves']], got['idle']), (['PMF (kcal/mol)'], ['pmf_2.csv']))
 
     def test_tables_that_the_window_leaves_out(self):
-        rest = lambda x: {k: v for k, v in x.items() if k not in ('made by', 'left_out')}
+        rest = lambda x: {k: v for k, v in x.items() if k not in ('made by', 'left_out', 'title', qp.TITLE)}
         self.put('pmf.csv', self.PMF)
         self.put('kin.csv', self.KIN)
         self.put('e.csv', TablesOfStates.PATH)
@@ -4342,6 +4344,21 @@ class Interface(Reaction, WithTables):
         got = self.ask('/api/paper', {'spec': spec})[1]
         self.assertEqual((len(got['tables']), got['sets'], rest(got['spec'])), (2, [], rest(spec)))
 
+    def test_the_title_goes_with_the_contents_until_somebody_writes_one(self):
+        self.put('pmf.csv', self.PMF)
+        self.put('kin.csv', self.KIN)
+        got = self.ask('/api/paper', {'spec': {'folder': self.dir}})[1]
+        for unused, title in ((True, 'PMF against CV'), (False, 'kcat and Km by Variant and PMF against CV'), (True, 'Mine'), (False, 'Mine')):
+            if unused:
+                got['spec']['tables'][0]['unused'] = True
+            else:
+                del got['spec']['tables'][0]['unused']
+            if title == 'Mine' and unused:
+                got['spec']['title'] = title
+            got = self.ask('/api/paper', {'spec': got['spec']})[1]
+            self.assertEqual((got['spec']['title'], '<h1>%s</h1>' % title in got['page']), (title, True))
+        self.assertNotIn('//', self.ask('/api/export', {'kind': 'json'}, raw=True)[1].decode())
+
     def test_tables_that_wait_can_be_added(self):
         self.reaction()
         self.put('pmf.csv', self.PMF)
@@ -4363,6 +4380,7 @@ class Interface(Reaction, WithTables):
 
         self.put('pmf.csv', self.PMF)
         self.put('kin.csv', self.KIN)
+        self.put('all/pmf.csv', self.PMF)
         self.put('book.xlsx', b'PK\x03\x04')
         gau(self.at('sp.log'), -158.3, '# m062x/def2tzvp', chain(180), nbf=99)
         send('a', 'pmf.csv')
@@ -4371,6 +4389,8 @@ class Interface(Reaction, WithTables):
         with zipfile.ZipFile(io.BytesIO(self.ask('/api/export', {'kind': 'zip'}, raw=True)[1])) as z:
             self.assertEqual({n.split('/')[0] for n in z.namelist()}, {'pmf_paper'})
             self.assertEqual(json.loads(z.read('pmf_paper/paper.json'))['folder'], '.')
+        send('g', 'all/pmf.csv')
+        self.assertEqual(self.ask('/api/paper', {'spec': {'uploaded': 'g'}})[1]['name'], 'all')
         send('b', 'pmf.csv', 'kin.csv')
         got = self.ask('/api/paper', {'spec': {'uploaded': 'b'}})[1]
         self.assertEqual((got['name'], len(got['tables'])), ('tables', 2))
