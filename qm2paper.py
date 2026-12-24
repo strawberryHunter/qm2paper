@@ -16,6 +16,7 @@ import base64
 import contextlib
 import copy
 import csv
+import datetime
 import difflib
 import fnmatch
 import functools
@@ -32,6 +33,7 @@ import locale
 import math
 import os
 import pathlib
+import posixpath
 import re
 import secrets
 import shutil
@@ -54,6 +56,7 @@ import zlib
 from bisect import bisect_right
 from collections import Counter, namedtuple
 from html.parser import HTMLParser
+from xml.etree import ElementTree
 
 __version__ = '1.0.4'
 
@@ -1504,7 +1507,7 @@ def files_below(folder, closed=None):
             own = is_own_output(here)
             dirs[:] = [d for d in dirs if d[0] != '.' and d != '__pycache__' and not (own and OWN.fullmatch(d))]
             tops += [x for x in (os.path.join(here, d) for d in dirs) if os.path.islink(x)]
-            out += [os.path.join(here, n) for n in names if n[0] != '.' and not (own and OWN.fullmatch(n))]
+            out += [os.path.join(here, n) for n in names if n[0] != '.' and n[:2] != '~$' and not (own and OWN.fullmatch(n))]          # ~$: a workbook is open
     return sorted(out, key=natural)
 
 
@@ -1620,7 +1623,8 @@ class Reader:
 
 # ---------------------------------------------------------------- tables: CSV and other columns of numbers
 
-TABLE = re.compile(r'(?i)\.(csv|tsv|xvg)(\.gz)?$')              # these are tables even if nobody says so
+TABLE = re.compile(r'(?i)\.((csv|tsv|xvg)(\.gz)?|xls[xm])$')     # these are tables even if nobody says so
+END = re.compile(r'(?i)(\.(csv|tsv|xvg|xls[xm]|dat|txt|out|gz))+$')
 NO_TABLE = re.compile(r'(?i)\.(xyz|pdb|gro|cif|inp|com|gjf|mol2?|sdf|cube?|f?chk|gbw|hess|molden|wfn|py|sh|json|ya?ml|html?|docx?|pdf|png|jpe?g|svg|zip|tar)(\.gz)?$')
 MOST, MOST_FILES = 12, 60                                       # figures, and tables that are read, if a whole folder was given
 NOTHING = set('- – — . .. ... … ? na n/a #n/a n.a. nan nd n.d. none null #div/0! #value! #ref! #num!'.split()) | {''}
@@ -1849,14 +1853,106 @@ def cut(lines, d):
     return out
 
 
+def workbook(file):
+    """[(name, lines)] of the visible sheets of a workbook. Line 5 is row 5, with its cells as the program shows them and tabs between them."""
+    own = lambda x: x.tag.rpartition('}')[2]
+    with zipfile.ZipFile(file) as z:
+        def each(part, *names):
+            """The elements with these names in a part of the file."""
+            with z.open(part) as f:
+                if b'<!DOCTYPE' in f.read(4096):                # no program writes one
+                    raise ValueError(part)
+            with z.open(part) as f:
+                for _, x in ElementTree.iterparse(f):
+                    if own(x) in names:
+                        yield x
+                        x.clear() if names == ('row',) else None
+
+        have = set(z.namelist())
+        links = {x.get('Id'): posixpath.normpath(posixpath.join('/xl', x.get('Target'))).lstrip('/') for x in each('xl/_rels/workbook.xml.rels', 'Relationship')}
+        text = lambda x: ''.join(t.text or '' for r in x for t in (r if own(r) == 'r' else [r]) if own(t) == 't')          # without the readings of Japanese words
+        shared = [text(x) for x in each('xl/sharedStrings.xml', 'si')] if 'xl/sharedStrings.xml' in have else []
+        percent, days, codes = set(), {}, {}                    # numbers that are shown as 45 % or as a day
+        for x in each('xl/styles.xml', 'numFmt', 'cellXfs') if 'xl/styles.xml' in have else ():
+            codes.update({x.get('numFmtId'): x.get('formatCode', '')} if own(x) == 'numFmt' else {})
+            for n, y in enumerate(x):
+                k = y.get('numFmtId', '0')
+                code = re.sub(r'"[^"]*"|\\.|\[(?![hms]+\])[^\]]*\]', '', codes.get(k, {'9': '%', '10': '%', '22': 'y h'}.get(k, 'y' if k in ('14', '15', '16', '17') else 'h' if k in ('18', '19', '20', '21', '45', '46', '47') else '')))
+                percent |= {str(n)} if '%' in code else set()
+                days.update({str(n): bool(re.search('(?i)[yd]', code))} if re.search('(?i)[ymdhs]', code) and '%' not in code else {})
+        book = {own(x): x for x in each('xl/workbook.xml', 'workbookPr', 'sheets')}
+        first = datetime.datetime(1904, 1, 1) if 'workbookPr' in book and book['workbookPr'].get('date1904') in ('1', 'true') else datetime.datetime(1899, 12, 30)
+
+        def shown(c):
+            """A cell as text."""
+            kind, style, v = c.get('t'), c.get('s', '0'), next((x.text for x in c if own(x) == 'v'), None)
+            if kind == 'inlineStr' or v is None:
+                return ''.join(text(x) for x in c if own(x) == 'is')
+            if kind == 's':
+                return shared[int(v)]
+            if kind in ('str', 'e', 'b', 'd'):
+                return {'0': 'FALSE', '1': 'TRUE'}.get(v, v) if kind == 'b' else v
+            if style not in days:
+                return '%.15g%%' % (100 * float(v)) if style in percent else '%.15g' % float(v)
+            n = round(86400 * float(v))
+            day = first + datetime.timedelta(seconds=n)
+            return '%d:%02d:%02d' % (n // 3600, n // 60 % 60, n % 60) if not days[style] else day.strftime('%Y-%m-%d %H:%M:%S' if n % 86400 else '%Y-%m-%d')
+
+        out = []
+        for sheet in book['sheets']:
+            part = links.get(next((v for k, v in sheet.items() if k.rpartition('}')[2] == 'id'), ''), '')
+            if sheet.get('state', 'visible') != 'visible' or part not in have or 'chartsheet' in part:
+                continue
+            lines, at = [], 0
+            for row in each(part, 'row'):
+                at, k, cells = int(row.get('r') or at + 1), 0, {}
+                for c in row:
+                    name = re.match('[A-Z]+', c.get('r') or '')
+                    k = functools.reduce(lambda n, a: 26 * n + ord(a) - 64, name.group(), 0) if name else k + 1
+                    if k > 16384:                               # more than a sheet has
+                        raise ValueError(k)
+                    cells[k] = ' '.join(shown(c).split())
+                last = max((k for k, x in cells.items() if x), default=0)
+                if last:
+                    line_ = io.StringIO()
+                    csv.writer(line_, delimiter='\t', lineterminator='').writerow([cells.get(n, '') for n in range(1, last + 1)])
+                    lines.append((at, line_.getvalue()))
+            out.append((sheet.get('name', ''), lines))
+        return out
+
+
 def read_table(path):
-    """The table in a CSV file or in any other with columns. An InputError says why there is none."""
+    """The table in a CSV file, in the first sheet with numbers of a workbook, or in any other file with columns. An InputError says why there is none."""
     called = os.path.basename(path)
-    if re.search(r'(?i)\.(xls[xmb]?|ods|numbers)$', path):
-        raise InputError('%s is a workbook. Save the sheet as CSV first.' % called)
+    if re.search(r'(?i)\.(xlsb?|ods|numbers)$', path):
+        raise InputError('%s is a workbook of %s kind. Save the sheet as CSV first.' % (called, 'an older' if path.lower().endswith('.xls') else 'another'))
     if NO_TABLE.search(path):
         raise InputError('%s is no output of Gaussian, ORCA, NWChem, Psi4, QUICK or xTB, and no table.' % called)
-    lines = [(n, x) for n, x in enumerate(re.split('\r\n|\r|\n', decoded(path)), 1) if x.strip()]
+    if not re.search(r'(?i)\.xls[xm]$', path):
+        return table_in(path, [(n, x) for n, x in enumerate(re.split('\r\n|\r|\n', decoded(path)), 1) if x.strip()])
+    with open(path, 'rb') as f:
+        try:
+            sheets = workbook(f)
+        except (zipfile.BadZipFile, zlib.error, OSError, EOFError, LookupError, ValueError, TypeError, OverflowError, RuntimeError, SyntaxError):          # damaged, no XML, or with a password
+            raise InputError('%s cannot be read as a workbook.' % called)
+    found = []
+    for name, lines in sheets:
+        try:
+            found.append((name, table_in(path, lines)))
+        except InputError:
+            pass
+    if not found:
+        raise InputError('%s holds no table: there are no columns with numbers.' % called)
+    (name, t), more = found[0], ['"%s"' % x for x, _ in found[1:]]
+    if more:
+        t.notes.append('%s: only the sheet "%s" was read. The sheet%s %s hold%s numbers too; save %s to use %s.' % (
+            called, name, 's' * (len(more) > 1), listed(more), 's' * (len(more) < 2), *(('it as a file of its own', 'it') if len(more) < 2 else ('them as files of their own', 'them'))))
+    return t
+
+
+def table_in(path, lines):
+    """The table in numbered lines of a file."""
+    called = os.path.basename(path)
     asked = re.fullmatch(r'\s*"?sep=(.)"?[;,]*\s*', lines[0][1]) if lines else None          # a line for Excel
     lines, rest = lines[bool(asked):], 0
     for i, (n, x) in enumerate(lines):
@@ -1983,7 +2079,7 @@ def set_of(t, names, energies, kind):
 
 def stem_of(path):
     """'free_energy.csv' -> 'free energy'"""
-    return re.sub(r'(?i)\.(gz|csv|tsv|xvg|dat|txt|out)\b', '', os.path.basename(path)).replace('_', ' ')
+    return END.sub('', os.path.basename(path)).replace('_', ' ')
 
 
 PLOTS = ('line', 'points', 'bars', 'none')
@@ -2172,7 +2268,7 @@ def typed_table(d, p, n):
 
 def short_names(paths):
     """What tells files apart: 'WT' and 'H7R' for pmf_WT.csv and pmf_H7R.csv."""
-    parts = [[y for y in re.split(r'[\s_\-/\\]+', re.sub(r'(?i)(\.(csv|tsv|xvg|dat|txt|out|gz))+$', '', x)) if y] or [x] for x in paths]
+    parts = [[y for y in re.split(r'[\s_\-/\\]+', END.sub('', x)) if y] or [x] for x in paths]
     for cut_, end in ((slice(1, None), 0), (slice(0, -1), -1)):
         while len(parts) > 1 and all(len(x) > 1 for x in parts) and len({x[end] for x in parts}) == 1:
             parts = [x[cut_] for x in parts]
@@ -5713,7 +5809,7 @@ def run(source, **options):
 
 def the_table(p):
     """The name of the one table that a paper is made of, or ''."""
-    return re.sub(r'(?i)(\.(csv|tsv|xvg|dat|txt|out|gz))+$', '', os.path.basename(p.files[0])) if len(p.files) == 1 and not p.used else ''
+    return END.sub('', os.path.basename(p.files[0])) if len(p.files) == 1 and not p.used else ''
 
 
 def output_folder(p):
@@ -6282,7 +6378,7 @@ def docx(d, pictures=()):
 
 # ---------------------------------------------------------------- the browser interface: a server for one person on this computer
 
-LOOKS_LIKE_OUTPUT = re.compile(r'(?i)\.(log|out|output|txt|dat|csv|tsv|xvg)(\.gz)?$')
+LOOKS_LIKE_OUTPUT = re.compile(r'(?i)\.(log|out|output|txt|dat|csv|tsv|xvg|xls[xm])(\.gz)?$')
 
 
 def look(path):
@@ -6812,7 +6908,7 @@ body.over #stage iframe{opacity:.4}
 <header id="top"><b>QM2Paper</b><span id="where"></span><button class="plain" id="again" hidden>Open another</button><span id="get" hidden>Download <button class="main" id="pdf">PDF</button><button id="docx">Word</button><button id="zip" title="PDF, Word, HTML, figures, numbers as CSV, structures and the input as JSON">All files</button></span></header>
 <aside id="side"></aside>
 <div id="stage"><div class="sheet" id="empty"><h1>Drop output files or tables here</h1>
-<p>Outputs of Gaussian, ORCA, NWChem, Psi4, QUICK and xTB, or tables as CSV, such as a PMF along a CV. Cells copied from a spreadsheet can be pasted. The paper comes with its figures, tables and references, and every number shows the file and line it was read from.</p>
+<p>Outputs of Gaussian, ORCA, NWChem, Psi4, QUICK and xTB, or tables such as a PMF along a CV, as CSV or Excel files. Cells copied from a spreadsheet can be pasted. The paper comes with its figures, tables and references, and every number shows the file and line it was read from.</p>
 <div><button class="main" id="pickfolder">Choose a folder</button><button id="pickfiles">Choose files</button><button class="plain" id="example" hidden>Open the example</button></div></div>
 <div id="wait" role="status" hidden><span></span><i></i></div><div id="wrong" role="alert" hidden></div></div>
 <input type="file" id="folderinput" webkitdirectory multiple hidden><input type="file" id="filesinput" multiple hidden>
@@ -6877,10 +6973,10 @@ const head=await file.slice(0,300000).text();return F.marks.some(m=>head.include
 async function send(files){wrong();if(files.length===1&&/\.json$/i.test(files[0][0])){let given;try{given=JSON.parse(await files[0][1].text())}catch(e){return wrong(files[0][0]+' is not valid JSON: '+e.message)}return start({spec:given})}
 try{const batch=Math.random().toString(36).slice(2),named=[],maybe=[];let good=[],n=0,done=0,at=0;
 for(const f of files){if(n++%20==0)wait('Looking through '+files.length+' files',n/files.length);const [name,file]=f,alone=!name.includes('/'); // alone: chosen by name, not with a folder
-if(name.split('/').some(x=>x[0]==='.')||!file.size)continue;
-if(await isOutput(file)||/\.(csv|tsv|xvg)$/i.test(name)||alone&&/\.(dat|txt|out|xlsx)$/i.test(name))good.push(f);else if(/\.(dat|txt|out)$/i.test(name))maybe.push(f)}
+if(name.split('/').some(x=>x[0]==='.'||x.startsWith('~$'))||!file.size)continue;
+if(await isOutput(file)||/\.(csv|tsv|xvg|xls[xm])$/i.test(name)||alone&&/\.(dat|txt|out)$/i.test(name))good.push(f);else if(/\.(dat|txt|out)$/i.test(name))maybe.push(f)}
 if(!good.length)good=maybe;
-const book=files.find(f=>/\.(xls|xlsm|xlsb|ods|numbers)$/i.test(f[0]));
+const book=files.find(f=>/\.(xlsb?|ods|numbers)$/i.test(f[0]));
 if(!good.length)throw new Error(book?book[0]+' is a workbook. Save the sheet as CSV first, or copy its cells and paste them here.':'None of these files is a table or an output of Gaussian, ORCA, NWChem, Psi4, QUICK or xTB.');
 const one=async()=>{while(at<good.length){const [name,file]=good[at++],r=await ask('upload?batch='+batch+'&name='+encodeURIComponent(name),file);if(!name.includes('/'))named.push((await r.json()).path);
 wait('Copying '+(++done)+' of '+good.length+' files',done/good.length)}};

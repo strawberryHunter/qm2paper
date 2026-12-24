@@ -973,6 +973,12 @@ class Clicks:
         self.becomes(lambda: page.inner_text('#where'), 'pmf')
         page.set_input_files('#filesinput', self.at('book.xls'))
         self.becomes(lambda: page.inner_text('#wrong'), 'book.xls is a workbook. Save the sheet as CSV first, or copy its cells and paste them here.')
+        with zipfile.ZipFile(self.at('book.xlsx'), 'w') as z:
+            for part, text in base.Workbooks.BOOK.items():
+                z.writestr(part, text.replace('State', 'Variant'))
+        page.set_input_files('#filesinput', self.at('book.xlsx'))
+        self.becomes(lambda: (page.inner_text('#where'), self.figures(), page.inner_text('#wrong')), ('book', ['ΔG and Yield by Variant'], ''))
+        self.assertIn('55.5', self.paper().inner_text('body'))
         with page.expect_file_chooser() as chooser:
             page.evaluate('document.getElementById("folderinput").click()')
         chooser.value.set_files(self.at('all'))

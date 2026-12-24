@@ -3219,6 +3219,80 @@ class Tables(WithTables):
         self.assertEqual((t.columns[1].values, t.columns[1].bad), ([2., None, None, 5.], [1, 2]))
 
 
+class Workbooks(WithTables):
+    """Sheets of a spreadsheet program, without the detour over CSV."""
+    BOOK = {'xl/workbook.xml': '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
+                               '<sheet name="Notes" sheetId="1" r:id="rId1"/><sheet name="Old" sheetId="2" state="hidden" r:id="rId2"/><sheet name="Path" sheetId="3" r:id="rId3"/></sheets></workbook>',
+            'xl/_rels/workbook.xml.rels': '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/>'
+                                          '<Relationship Id="rId2" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Target="/xl/worksheets/sheet3.xml"/></Relationships>',
+            'xl/sharedStrings.xml': '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>State</t></si><si><r><t>Δ</t></r><r><rPr><i/></rPr><t>G (kcal/mol)</t></r></si>'
+                                    '<si><t>R</t><rPh sb="0" eb="1"><t>reading</t></rPh></si><si><t>TS "one"</t></si><si><t>only words\nhere</t></si></sst>',
+            'xl/styles.xml': '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts><numFmt numFmtId="164" formatCode="0.0%"/><numFmt numFmtId="165" formatCode="yyyy\\-mm\\-dd"/>'
+                             '<numFmt numFmtId="166" formatCode="0.0&quot; steps&quot;"/></numFmts><cellStyleXfs><xf numFmtId="9"/></cellStyleXfs>'
+                             '<cellXfs><xf numFmtId="0"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="166"/><xf numFmtId="20"/><xf numFmtId="22"/></cellXfs></styleSheet>',
+            'xl/worksheets/sheet1.xml': '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>4</v></c></row></sheetData></worksheet>',
+            'xl/worksheets/sheet2.xml': '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row></sheetData></worksheet>',
+            'xl/worksheets/sheet3.xml': '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                                        '<row r="2"><c r="A2" t="s"><v>0</v></c><c r="B2" t="s"><v>1</v></c><c r="D2" t="inlineStr"><is><t>Yield</t></is></c><c r="E2" t="str"><f>"a"</f><v>Day</v></c></row>'
+                                        '<row r="3"><c r="A3" t="s"><v>2</v></c><c r="B3"><v>0</v></c><c r="D3" s="1"><v>0.45</v></c><c r="E3" s="2"><v>45992</v></c></row>'
+                                        '<row r="5"><c r="A5" t="s"><v>3</v></c><c r="B5" s="3"><f>1+1</f><v>17.899999999999999</v></c><c r="C5" t="e"><v>#DIV/0!</v></c><c r="D5" s="1"><v>0.555</v></c><c r="E5" s="5"><v>45993.5</v></c></row>'
+                                        '</sheetData></worksheet>'}
+
+    def book(self, name='book.xlsx', **changed):
+        """changed: other text for a part, by the last word of its name."""
+        with zipfile.ZipFile(self.at(name), 'w', zipfile.ZIP_DEFLATED) as z:
+            for part, text in self.BOOK.items():
+                text = changed.get(os.path.basename(part).split('.')[0], text)
+                if text is not None:
+                    z.writestr(part, text if isinstance(text, bytes) else '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + text)
+        return self.at(name)
+
+    def test_the_first_sheet_with_numbers(self):
+        t = qp.read_table(self.book())
+        self.assertEqual([(c.name, c.unit) for c in t.columns], [('State', ''), ('ΔG', 'kcal/mol'), ('Yield', '%'), ('Day', '')])
+        self.assertEqual((t.columns[0].cells, t.columns[1].values, t.columns[1].decimals, t.at), (['R', 'TS "one"'], [0., 17.9], 1, [3, 5]))
+        self.assertEqual((t.columns[2].values, t.columns[3].cells), ([45., 55.5], ['2025-12-01', '2025-12-02 12:00:00']))         # as the program shows them
+        self.assertEqual((t.texts[1], t.notes), ('"TS ""one"""\t17.9\t#DIV/0!\t55.5%\t2025-12-02 12:00:00', []))
+
+    def test_other_sheets_are_named(self):
+        sheet = self.BOOK['xl/worksheets/sheet3.xml']
+        self.assertEqual(qp.read_table(self.book(sheet1=sheet)).notes, ['book.xlsx: only the sheet "Notes" was read. The sheet "Path" holds numbers too; save it as a file of its own to use it.'])
+
+    def test_what_other_programs_leave_out(self):
+        rows = '<row><c><v>1</v></c><c><v>2.5</v></c></row><row><c><v>2</v></c><c><v>3.5</v></c></row>'
+        t = qp.read_table(self.book(sheet1='<x:worksheet xmlns:x="http://purl.oclc.org/ooxml/spreadsheetml/main"><x:sheetData>%s</x:sheetData></x:worksheet>' % rows.replace('</', '</x:').replace('<r', '<x:r').replace('<c>', '<x:c>').replace('<v>', '<x:v>'),
+                                    sharedStrings=None, styles=None, sheet3=self.BOOK['xl/worksheets/sheet2.xml']))
+        self.assertEqual(([c.values for c in t.columns], t.at), ([[1., 2.], [2.5, 3.5]], [1, 2]))
+
+    def test_a_workbook_gives_a_paper(self):
+        d = qp.compose(qp.load(self.book()))
+        self.assertIn('17.9 kcal/mol', d.text())
+        self.assertIn('book.xlsx', d.text())
+        p = qp.load({'folder': self.dir, 'tables': [{'file': 'book.xlsx', 'y': 'Yield'}]})
+        self.assertEqual([p.tables[0].ys[0].text(k) for k in (0, 1)], ['45.0', '55.5'])
+        self.put('~$book.xlsx', 'locked')                      # while the spreadsheet program has it open
+        self.assertEqual((len(qp.load(self.dir).sets + qp.load(self.dir).tables), qp.load(self.dir).left), (1, []))
+
+    def test_what_is_no_workbook(self):
+        for name, data, why in (('a.xlsx', b'PK\x03\x04', 'a.xlsx cannot be read as a workbook.'), ('b.xls', b'\xd0\xcf\x11\xe0', 'b.xls is a workbook of an older kind. Save the sheet as CSV first.'),
+                                ('c.ods', b'PK', 'c.ods is a workbook of another kind. Save the sheet as CSV first.'), ('d.xlsx', b'', 'd.xlsx cannot be read as a workbook.')):
+            with self.assertRaises(qp.InputError) as e:
+                qp.read_table(self.put(name, data))
+            self.assertEqual(str(e.exception), why)
+        with open(self.book(), 'rb') as f:
+            whole = f.read()
+        end = whole.rindex(b'PK\x05\x06')                      # a list of contents that begins before the file does
+        with self.assertRaises(qp.InputError):
+            qp.read_table(self.put('e.xlsx', whole[:end + 12] + b'\xff\xff\xff\x7f' + whole[end + 16:]))
+        sheet = self.BOOK['xl/worksheets/sheet3.xml']
+        for change, why in (({'sheet3': self.BOOK['xl/worksheets/sheet1.xml']}, 'book.xlsx holds no table: there are no columns with numbers.'), ({'workbook': None}, 'book.xlsx cannot be read as a workbook.'),
+                            ({'sheet3': sheet[:300]}, 'book.xlsx cannot be read as a workbook.'), ({'sheet3': '<!DOCTYPE a [<!ENTITY b "c">]>' + sheet}, 'book.xlsx cannot be read as a workbook.'),
+                            ({'sharedStrings': None}, 'book.xlsx cannot be read as a workbook.'), ({'sheet3': sheet.replace('"B3"', '"BBBBBBBB3"')}, 'book.xlsx cannot be read as a workbook.')):
+            with self.assertRaises(qp.InputError) as e:
+                qp.read_table(self.book(**change))
+            self.assertEqual(str(e.exception), why)
+
+
 class TablesOfStates(WithTables):
     """Names such as R, TS and P next to energies make an energy profile, like numbers in the JSON file."""
     PATH = 'State,ΔG (kcal/mol)\nR,0.0\nTS1,17.4\nIM,5.2\nTS2,12.8\nP,-6.1\n'
@@ -3540,7 +3614,7 @@ class TablesInTheInput(WithTables):
         self.put('b.csv', 'State,Note\nR,first\n')
         self.assertEqual(self.error({'folder': self.dir, 'tables': [{'file': 'b.csv'}]}), 'b.csv holds no table: there are no columns with numbers.')
         self.assertEqual(self.error(self.at('b.csv')), 'b.csv holds no table: there are no columns with numbers.')
-        self.assertEqual(self.error(self.put('c.xlsx', b'PK\x03\x04')), 'c.xlsx is a workbook. Save the sheet as CSV first.')
+        self.assertEqual(self.error(self.put('c.xlsx', b'PK\x03\x04')), 'c.xlsx cannot be read as a workbook.')
         self.assertEqual(self.error(self.put('c.pdb', 'ATOM 1 2 3\nATOM 2 3 4\n')), 'c.pdb is no output of Gaussian, ORCA, NWChem, Psi4, QUICK or xTB, and no table.')
 
     def test_numbers_from_python(self):
@@ -4477,9 +4551,9 @@ class Interface(Reaction, WithTables):
         self.assertEqual((got['name'], len(got['tables']), got['idle']), ('outputs', 1, []))
         send('d', 'pmf.csv', 'book.xlsx')
         got = self.ask('/api/paper', {'spec': {'uploaded': 'd', 'files': ['pmf.csv', 'book.xlsx']}})[1]
-        self.assertEqual((len(got['tables']), got['left']), (1, [{'file': 'book.xlsx', 'why': 'a workbook: save the sheet as CSV first', 'line': 0}]))
+        self.assertEqual((len(got['tables']), got['left']), (1, [{'file': 'book.xlsx', 'why': 'cannot be read as a workbook', 'line': 0}]))
         send('e', 'book.xlsx')
-        self.assertEqual(self.ask('/api/paper', {'spec': {'uploaded': 'e', 'files': ['book.xlsx']}})[1]['error'], 'book.xlsx is a workbook. Save the sheet as CSV first.')
+        self.assertEqual(self.ask('/api/paper', {'spec': {'uploaded': 'e', 'files': ['book.xlsx']}})[1]['error'], 'book.xlsx cannot be read as a workbook.')
 
     def test_the_place_of_uploads_is_not_shown(self):
         self.ask('/api/upload?batch=one&name=a.log', b' Entering Gaussian System, Link 0=g16\n')
