@@ -1,0 +1,44 @@
+{
+  "made by": "qm2paper 1.0.4 bb23b58b6fac",
+  "title": "Gibbs energy profile of C₆H₁₀",
+  "authors": "",
+  "affiliation": "",
+  "abstract": "",
+  "introduction": "",
+  "discussion": "",
+  "conclusion": "",
+  "acknowledgments": "",
+  "folder": "../diels-alder",
+  "sets": [
+    {
+      "name": "diels-alder",
+      "type": "reaction",
+      "energy": "G",
+      "unit": "kcal/mol",
+      "temperature": 298.15,
+      "states": [
+        {
+          "label": "butadiene",
+          "files": ["butadiene.out.gz"]
+        },
+        {
+          "label": "ethylene",
+          "files": ["ethylene.out.gz"]
+        },
+        {
+          "label": "butadiene + ethylene",
+          "sum": ["butadiene", "ethylene"]
+        },
+        {
+          "label": "TS",
+          "files": ["TS.out.gz"]
+        },
+        {
+          "label": "cyclohexene",
+          "files": ["cyclohexene.out.gz"]
+        }
+      ]
+    }
+  ],
+  "// files as written": "0cab5a81 1ef4e286 4b363c98 73c9a6ba 9b0eaf10 e38b0439 f0c0cb09 f54bfc54 fae5d5a6 fd7027d5"
+}

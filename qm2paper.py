@@ -54,7 +54,7 @@ from bisect import bisect_right
 from collections import Counter, namedtuple
 from html.parser import HTMLParser
 
-__version__ = '1.0.3'
+__version__ = '1.0.4'
 
 EH_KCAL = 627.5094740631          # CODATA 2018
 EH_KJ = 2625.4996394799
@@ -2262,8 +2262,10 @@ class Set:
     @property
     def noun(self):
         """What the states of the set are called in the text."""
+        if self.type == 'reaction':
+            return 'stationary point' if all(any(j.opt or j.freq for j in x.jobs) for s in self.states for x in s.parts or [s]) else 'state'
         if self.type != 'isomers':
-            return {'conformers': 'conformer', 'molecules': 'molecule', 'reaction': 'stationary point'}.get(self.type, 'structure')
+            return {'conformers': 'conformer', 'molecules': 'molecule'}.get(self.type, 'structure')
         real = [s for s in self.states if s.atoms]
         return 'state' if len(real) < len(self.states) else 'spin state' if len({s.core.mult for s in real}) > 1 and len({identity(s) for s in real}) == 1 else 'isomer'
 
@@ -4047,7 +4049,7 @@ def auto_abstract(d):
         if g.type == 'reaction' and len(g.states) > 1:
             tops, ways = g.tops(), [x for _, x in g.paths()]
             top, last = min(tops, key=lambda s: s.dE), g.states[-1]
-            text = '%s calculated%s.' % (total(len(g.states), 'stationary point'), at)
+            text = '%s calculated%s.' % (total(len(g.states), g.noun), at)
             if len(tops) > 1:
                 text += ' Of the highest points along the %s pathways, %s is the lowest, %s %s %s %s.' % (
                     number(sum(len(x) > 1 for x in ways)), top.label, d.marks.mark(top.dE, show(abs(top.dE), digits)), g.unit, 'below' if top.dE < 0 else 'above', g.reference)
@@ -4121,9 +4123,10 @@ h2{font-size:10.5pt;margin:11pt 0 3pt;break-after:avoid}
 h3{font-size:9.2pt;margin:8pt 0 2pt;break-after:avoid}
 .authors{font-size:10pt;margin:0 0 2pt}
 .affiliation{font-size:8.6pt;color:var(--grey);margin:0 0 4pt}
-.abstract{margin:9pt 0 12pt;padding:7pt 0 8pt;border:solid var(--hair);border-width:.75pt 0}
+.abstract{margin:9pt 0 14pt;padding:7pt 0 8pt;border:solid var(--hair);border-width:.75pt 0}
 .abstract b{font-family:Arial,Helvetica,"Liberation Sans",sans-serif;font-size:8.6pt;margin-right:5pt}
 .cols{column-count:2;column-gap:7mm}
+.cols>:first-child{margin-top:0}.wide+.cols{margin-top:14pt} /* the second column begins without a margin */
 p{margin:0 0 5pt;text-align:justify;hyphens:auto;orphans:2;widows:2}
 sup,sub{font-size:72%;line-height:0}
 figure,.tab{margin:7pt 0 9pt;break-inside:avoid}

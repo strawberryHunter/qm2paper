@@ -1,0 +1,36 @@
+﻿set,state,quantity,value,unit,file,line,text,worked out as
+diels-alder,butadiene,E,-155.999673574145,hartree,butadiene.out.gz,6709,Total DFT energy =     -155.999673574145,
+diels-alder,butadiene,ZPE,0.085501,hartree,butadiene.out.gz,8438,Zero-Point correction to Energy  =   53.653 kcal/mol  (  0.085501 au),
+diels-alder,butadiene,H corr.,0.091088,hartree,butadiene.out.gz,8440,Thermal correction to Enthalpy   =   57.158 kcal/mol  (  0.091088 au),
+diels-alder,butadiene,G corr.,0.059067,hartree,,,,G − E
+diels-alder,butadiene,lowest mode,176.81,cm-1,butadiene.out.gz,8686,7      176.810 ||    0.000221           0.005         0.215       0.313,
+diels-alder,ethylene,E,-78.589764939244,hartree,ethylene.out.gz,3309,Total DFT energy =      -78.589764939244,
+diels-alder,ethylene,ZPE,0.051216,hartree,ethylene.out.gz,4251,Zero-Point correction to Energy  =   32.138 kcal/mol  (  0.051216 au),
+diels-alder,ethylene,H corr.,0.0552,hartree,ethylene.out.gz,4253,Thermal correction to Enthalpy   =   34.639 kcal/mol  (  0.055200 au),
+diels-alder,ethylene,G corr.,0.029041,hartree,,,,G − E
+diels-alder,ethylene,lowest mode,834.954,cm-1,ethylene.out.gz,4381,7      834.954 ||    0.000747           0.017         0.728       0.934,
+diels-alder,TS,E,-234.564764955672,hartree,TS.out.gz,42831,Total DFT energy =     -234.564764955672,
+diels-alder,TS,ZPE,0.14069,hartree,TS.out.gz,45955,Zero-Point correction to Energy  =   88.284 kcal/mol  (  0.140690 au),
+diels-alder,TS,H corr.,0.148026,hartree,TS.out.gz,45957,Thermal correction to Enthalpy   =   92.888 kcal/mol  (  0.148026 au),
+diels-alder,TS,G corr.,0.111177,hartree,,,,G − E
+diels-alder,TS,lowest mode,-509.209,cm-1,TS.out.gz,46464,1     -509.209 ||    0.006532           0.151         6.367      12.421,
+diels-alder,cyclohexene,E,-234.667351889788,hartree,cyclohexene.out.gz,3892,Total DFT energy =     -234.667351889788,
+diels-alder,cyclohexene,ZPE,0.147069,hartree,cyclohexene.out.gz,7016,Zero-Point correction to Energy  =   92.287 kcal/mol  (  0.147069 au),
+diels-alder,cyclohexene,H corr.,0.153492,hartree,cyclohexene.out.gz,7018,Thermal correction to Enthalpy   =   96.318 kcal/mol  (  0.153492 au),
+diels-alder,cyclohexene,G corr.,0.118458,hartree,,,,G − E
+diels-alder,cyclohexene,lowest mode,167.779,cm-1,cyclohexene.out.gz,7531,7      167.779 ||    0.000334           0.008         0.326       0.349,
+diels-alder,butadiene + ethylene,G,-234.501330,hartree,,,,butadiene + ethylene
+diels-alder,butadiene + ethylene,ΔE,0.000000,kcal/mol,,,,zero of the scale
+diels-alder,butadiene + ethylene,Δ(E + ZPE),0.000000,kcal/mol,,,,zero of the scale
+diels-alder,butadiene + ethylene,ΔH,0.000000,kcal/mol,,,,zero of the scale
+diels-alder,butadiene + ethylene,ΔG,0.000000,kcal/mol,,,,zero of the scale
+diels-alder,TS,G,-234.453588,hartree,,,,E + thermal correction to H − T·S
+diels-alder,TS,ΔE,15.482891,kcal/mol,,,,(TS − (butadiene + ethylene)) × 627.5095
+diels-alder,TS,Δ(E + ZPE),17.975986,kcal/mol,,,,(TS − (butadiene + ethylene)) × 627.5095
+diels-alder,TS,ΔH,16.573503,kcal/mol,,,,(TS − (butadiene + ethylene)) × 627.5095
+diels-alder,TS,ΔG,29.958649,kcal/mol,,,,(TS − (butadiene + ethylene)) × 627.5095
+diels-alder,cyclohexene,G,-234.548894,hartree,,,,E + thermal correction to H − T·S
+diels-alder,cyclohexene,ΔE,-48.891382,kcal/mol,,,,(cyclohexene − (butadiene + ethylene)) × 627.5095
+diels-alder,cyclohexene,Δ(E + ZPE),-42.395404,kcal/mol,,,,(cyclohexene − (butadiene + ethylene)) × 627.5095
+diels-alder,cyclohexene,ΔH,-44.370804,kcal/mol,,,,(cyclohexene − (butadiene + ethylene)) × 627.5095
+diels-alder,cyclohexene,ΔG,-29.846724,kcal/mol,,,,(cyclohexene − (butadiene + ethylene)) × 627.5095

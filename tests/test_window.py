@@ -976,6 +976,22 @@ class Clicks:
                 self.assertEqual((len(over), max(over + [0])), (2, 0))
                 self.assertEqual(set(page.eval_on_selector_all('.si small', LAST_NUMBER)), {1})
 
+    def test_both_columns_begin_at_the_same_height(self):
+        for k in range(9):                                                      # so many that the figure goes across, with columns above and below it
+            gau(self.at('sp', 'S%d.log' % k), -158. + .01 * (k % 3), '# b3lyp/6-31g(d)', chain(60 + 13 * k))
+        for name, folder in (('nine', self.at('sp')), ('three', self.reaction())):
+            p = qp.run(folder, output=self.at('out_' + name), formats=['html'], type='reaction')
+            page = self.browser.new_page(viewport={'width': 1300, 'height': 900})
+            self.addCleanup(page.close)
+            page.goto(pathlib.Path(p.outputs['html']).as_uri())
+            tops = page.eval_on_selector_all('.cols', """all => all.map(c => { const edge = c.getBoundingClientRect(), r = [...c.children].flatMap(e => [...e.getClientRects()]);
+                const first = x => x.length ? Math.min(...x.map(a => a.top)) - edge.top : null; return [first(r.filter(a => a.left < edge.left + 60)), first(r.filter(a => a.left > edge.left + edge.width / 2))] })""")
+            self.assertTrue(tops, name)
+            for left, right in tops:                                            # a short part may leave the right column empty, never the left one
+                self.assertIsNotNone(left, (name, tops))
+                self.assertAlmostEqual(left, 0, delta=1, msg=(name, tops))
+                self.assertAlmostEqual(right or 0, 0, delta=1, msg=(name, tops))
+
     def test_copied_coordinates(self):
         page = self.start()
         page.click('#example')

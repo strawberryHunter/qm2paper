@@ -2715,7 +2715,7 @@ class Paper(Reaction):
             d = qp.compose(qp.load({'energy': 'G', 'states': states}))
             return [qp.plain(b[1]).replace('\n', ' ') for b in d.blocks if b[0] in ('p', 'abstract') and 'high' in b[1]]
         self.assertEqual(text({'R': 0, 'TS-RR': 21.0, 'P-RR': -3, 'TS-RS': 22.4, 'P-RS': -4, 'TS-SR': 23.1, 'P-SR': -5, 'TS-SS': 21.9, 'P-SS': -6}), [
-            'Nine stationary points were calculated. Of the highest points along the four pathways, TS-RR is the lowest, 21.0 kcal/mol above R.',
+            'Nine states were calculated. Of the highest points along the four pathways, TS-RR is the lowest, 21.0 kcal/mol above R.',
             'Figure 1 shows the Gibbs energy profile and Table 1 the relative energies. The highest points along the four pathways are TS-RR (21.0), TS-RS (22.4), TS-SR (23.1), and '
             'TS-SS (21.9 kcal/mol). The Gibbs energies of P-RR, P-RS, P-SR, and P-SS are −3.0, −4.0, −5.0, and −6.0 kcal/mol relative to R.'])
         self.assertEqual(text({'R': 0, 'endo-TS': 20.1, 'exo-TS': 22.3, 'P': -10})[1],
@@ -2743,6 +2743,19 @@ class Paper(Reaction):
         text = self.paper().text()
         self.assertIn('Three stationary points were calculated', text)
         self.assertIn('R/sp.log:', text)                 # the printed paper names the file and line too
+
+    def test_only_what_was_optimised_is_a_stationary_point(self):
+        """Single points do not say how their structures were made, and typed numbers say even less."""
+        abstract = lambda spec: next(qp.plain(b[1]) for b in qp.compose(qp.load(spec)).blocks if b[0] == 'abstract')
+        for route, words in (('# %s b3lyp/6-31g(d)', 'Three states were calculated at the B3LYP/6-31G(d) level. The highest, TS, lies 18.8 kcal/mol above R.'),
+                             ('# %s freq b3lyp/6-31g(d)', 'Three stationary points were calculated at'), ('# %s opt b3lyp/6-31g(d)', 'Three stationary points were calculated at')):
+            with self.subTest(route):
+                for name, E, turn in (('R', -158., 180), ('TS', -157.97, 120), ('P', -158.01, 60)):
+                    gau(self.at('in', name + '.log'), E, route.replace('%s ', ''), chain(turn))
+                self.assertIn(words, abstract(self.at('in')))
+        gau(self.at('in', 'TS.log'), -157.97, '# b3lyp/6-31g(d)', chain(120))
+        self.assertIn('Three states were calculated', abstract(self.at('in')))                                  # one of them is not
+        self.assertIn('Three states were calculated.', abstract({'energy': 'G', 'states': {'R': 0, 'TS': 17.4, 'P': -6.1}}))
 
     def test_typed_numbers_get_no_made_up_facts(self):
         spec = {'energy': 'G', 'states': {'R': 0, 'TS': 17.4, 'P': -6.1}}
@@ -3107,7 +3120,7 @@ class Output(Reaction):
         self.assertIn('docx', str(e.exception))
 
 
-class Examples(Case):
+class Examples(Folder):
     """The folders and files in examples/ and the calls shown in the README."""
 
     def load(self, name):
@@ -3133,6 +3146,18 @@ class Examples(Case):
         for file, line, text in found:
             with gzip.open(file, 'rt', encoding='utf-8') as f:
                 self.assertEqual(' '.join(f.read().splitlines()[line - 1].split()), ' '.join(text.split()))
+
+    def test_the_finished_paper_is_what_the_program_writes(self):
+        examples = os.path.join(HERE, '..', 'examples')
+        qp.run(os.path.join(examples, 'diels-alder'), output=self.at('out'), formats=['html', 'csv', 'xyz', 'svg'])
+        def text(*path):
+            with open(os.path.join(*path), encoding='utf-8-sig') as f:
+                return f.read()
+        for name in ('paper.html', 'numbers.csv', 'structures.xyz', 'figures/Figure_1.svg', 'figures/Figure_2.svg'):
+            self.assertTrue(text(examples, 'diels-alder_paper', name) == text(self.dir, 'out', name),
+                            name + ' has changed. In examples/, run: python3 ../qm2paper.py diels-alder')
+        for name in ('paper.pdf', 'paper.docx', 'paper.json'):
+            self.assertTrue(os.path.exists(os.path.join(examples, 'diels-alder_paper', name)), name)
 
     def test_lengths_stand_clear_of_the_atoms(self):
         picture = next(f.svg for f in qp.figures(self.load('diels-alder')[0].sets[0]) if f.kind == 'structures')

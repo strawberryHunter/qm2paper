@@ -4,6 +4,8 @@ Give it a folder of quantum chemistry outputs and get a paper back: energy profi
 
 ![QM2Paper in the browser](docs/window.png)
 
+[This paper](examples/diels-alder_paper/paper.pdf) was made from the four outputs in [`examples/diels-alder`](examples/diels-alder). The other files that come with it, such as the Word version and the figures, are in [`examples/diels-alder_paper`](examples/diels-alder_paper).
+
 It reads **Gaussian** (98 to 16), **ORCA** (2.6 to 6.1), **NWChem** (6 and 7), **Psi4** (1.0 and newer), **QUICK** and **xTB** (6) and writes **PDF, Word and HTML**, the figures as SVG and PNG, the numbers as CSV, the structures as XYZ, and its own input as JSON. It is a single file that needs Python 3.8 or newer and nothing else. Your files stay on your computer.
 
 [한국어](#한국어)
@@ -154,6 +156,7 @@ python3 qm2paper.py 내_계산_폴더       # 명령줄에서 바로 만듭니�
 python3 qm2paper.py input.json       # 이름, 순서, 제목을 JSON으로 정합니다.
 ```
 
+- 결과 예시: [PDF](examples/diels-alder_paper/paper.pdf), [Word와 그림까지 전체](examples/diels-alder_paper)
 - Python 3.8 이상만 있으면 됩니다. 따로 설치할 것은 없습니다.
 - 계산 파일 없이 숫자만 있어도 됩니다: `{"energy": "G", "states": {"R": 0, "TS": 17.4, "P": -6.1}}`
 - 결과 폴더의 `paper.json`을 고쳐서 다시 실행하면 고친 논문이 나옵니다. 직접 고친 파일은 덮어쓰지 않습니다.
