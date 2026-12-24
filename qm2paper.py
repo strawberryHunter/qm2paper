@@ -28,6 +28,7 @@ import http.server
 import io
 import itertools
 import json
+import locale
 import math
 import os
 import pathlib
@@ -1587,7 +1588,7 @@ class Reader:
     """Reads output files, remembers them, and counts along for a progress bar."""
 
     def __init__(self, say=None):
-        self.kept, self.done, self.total, self.say = {}, 0, 0, say or (lambda text: None)
+        self.kept, self.tables, self.done, self.total, self.say = {}, {}, 0, 0, say or (lambda text: None)
 
     def __call__(self, path):
         self.done += 1
@@ -1602,6 +1603,506 @@ class Reader:
             return self.kept[key]
         except (OSError, EOFError, zlib.error) as e:
             return [], [Left(path, 'cannot be opened (%s)' % (getattr(e, 'strerror', '') or e), None)]
+
+    def table(self, path):
+        """The table in a file that is no output."""
+        at = os.stat(path)
+        key = path, at.st_mtime_ns, at.st_size
+        if key not in self.tables:
+            try:
+                self.tables[key] = read_table(path)
+            except InputError as e:
+                self.tables[key] = e
+        if isinstance(self.tables[key], InputError):
+            raise InputError(str(self.tables[key]))
+        return self.tables[key]
+
+
+# ---------------------------------------------------------------- tables: CSV and other columns of numbers
+
+TABLE = re.compile(r'(?i)\.(csv|tsv|xvg)(\.gz)?$')              # these are tables even if nobody says so
+NOTHING = set('- – — . .. ... … ? na n/a #n/a n.a. nan nd n.d. none null #div/0! #value! #ref! #num!'.split()) | {''}
+KNOWN_UNITS = set('Å ang angstrom angstroms bohr pm nm µm μm um mm cm m fs ps ns µs μs us ms s sec K °C ° deg degree degrees rad cal kcal J kJ eV meV keV hartree hartrees Eh Ha Ry au '
+                  'mol mmol M mM µM μM uM nM pM % g mg µg μg kg Da kDa amu bar atm Pa kPa MPa GPa V mV Hz kHz MHz GHz THz L mL µL μL uL ppm kT kBT RT Debye step steps frame frames'.split())
+SOMETIMES = {'A': r'(?i)dist|length|rms|radius|coord|\bcv|\bxi\b|ξ|^[rd]\b', 'D': r'(?i)dipole|[µμ]', 'min': r'(?i)time|^t$', 'h': r'(?i)time|^t$', 'd': r'(?i)time|^t$'}       # units only after such names
+
+
+class Column:
+    """One column of a table. values is None if it holds words."""
+
+    table, x, rows, free = None, None, (), False                # x and rows: in a figure; free: values by name, which may be of all sizes
+
+    def __init__(self, head, name, unit, cells, values=None, errors=None, decimals=0, at=0):
+        self.head, self.name, self.unit, self.cells, self.values, self.errors, self.decimals, self.at = head, name, unit, cells, values, errors, max(0, decimals), at
+
+    def called(self, title):
+        """The same column under another name, which may bring its unit along."""
+        out, (name, unit) = copy.copy(self), name_and_unit(title)
+        out.name, out.unit = name, unit or self.unit
+        return out
+
+    def num(self, k):
+        """The number in a row, with its source."""
+        return self.table.num(self, k)
+
+    @property
+    def title(self):
+        return self.name + (' (%s)' % self.unit if self.unit else '')
+
+    @functools.cached_property
+    def digits(self):
+        """The decimals to print: those of the file, if they are not too many. None: every number has three digits, because they are very small, large or different."""
+        sizes = [abs(v) for v in self.values if v]
+        if not sizes:
+            return min(self.decimals, 2)
+        top, energy = max(sizes), self.unit in UNITS or self.unit == 'hartree'
+        n, span = self.decimals, max(v for v in self.values if v is not None) - min(v for v in self.values if v is not None) or top
+        if n > 2:                                               # one number behind the difference between the values
+            n = min(n, max(0 if top >= 1e5 else {'eV': 2, 'meV': 0, 'hartree': 6}.get(self.unit, 1) if energy else max(1, 2 - math.floor(math.log10(top))), 1 - math.floor(math.log10(span))))
+        if energy:
+            return n
+        return None if top < .01 or top >= 1e6 and span > .01 * top or self.free and top > 300 * min(sizes) and min(sizes) < 20 * 10 ** -n or self.decimals > 2 and min(sizes) < .2 * 10 ** -n else n
+
+    def show(self, v, most=3):
+        """A number of this column the way it is printed. most: its digits, if the column has numbers of all sizes."""
+        if self.digits is not None or not v:
+            return show(v, self.digits or 0)
+        e = math.floor(math.log10(abs(v)) + 1e-12)
+        return show(v, max(0, most - 1 - e)) if -4 < e < 5 else '%s × 10%s' % (show(v / 10. ** e, most - 1), small('^{%s}' % show(e, 0)))
+
+    def text(self, k):
+        """The number in a row the way it is printed."""
+        typed = re.sub(r'(?i)[^\d]|(?<=\d)\s*(e|d|[×x*·]\s*10).*|(±|\+/?[-−–]|\().*', '', self.cells[k]).lstrip('0')
+        whole = not re.search(r'[.,]\d', self.cells[k])
+        return self.show(self.values[k], min(3, max(1, len(typed.rstrip('0') if whole else typed))))
+
+
+class Sheet:
+    """A table in a file, with the line that every row stands in."""
+
+    def __init__(self, path, title, columns, at, texts, notes=()):
+        self.path, self.title, self.columns, self.at, self.texts, self.notes = path, title, columns, at, texts, list(notes)
+        for c in columns:
+            c.table = self
+
+    def num(self, column, k):
+        """The number in a row, with its source."""
+        return Num(column.values[k], Src(self.path, self.at[k], self.texts[k][:160]), unit=column.unit)
+
+
+def decoded(path):
+    """The text of a table in whatever encoding a spreadsheet saved it."""
+    with (gzip.open if path.endswith('.gz') else open)(path, 'rb') as f:
+        b = f.read()
+    if b[:2] in (b'\xff\xfe', b'\xfe\xff'):
+        return b.decode('utf-16', 'replace')
+    if b'\0' in b:
+        raise InputError('%s is not a text file.' % os.path.basename(path))
+    for code in ('utf-8-sig', locale.getpreferredencoding(False), 'euc_kr'):
+        try:
+            text = b.decode(code)
+            if code != 'euc_kr' or re.search('[가-힣]{2}', text):      # one alone is more likely two signs of another encoding
+                return text
+        except (UnicodeDecodeError, LookupError):
+            pass
+    return b.decode('cp1252', 'replace')
+
+
+def is_unit(text, name=''):
+    """Whether it can be the unit of what is called name: 'kcal/mol', 's-1', '10^-3 M s-1', but not '298 K' or 'B3LYP'."""
+    text = text.translate(DOWN)
+    if squash(text) == 'au':
+        return True
+    if re.match(r'\s*(?!1\s*/|10\s*[\^+−-])\d', text) or re.sub(r'[^\W\d_]+|[%°\s·.*/()^×\d+−–-]', '', text):
+        return False
+    found = re.findall(r'°C|[%°]|[^\W\d_]+', text)
+    sure = [w in KNOWN_UNITS for w in found]
+    return bool(found) and all(y or w in SOMETIMES and (any(sure) or re.search(SOMETIMES[w], name)) for w, y in zip(found, sure))
+
+
+def tidy_unit(text):
+    """'kcal mol-1' -> 'kcal/mol', 's^-1' -> 's⁻¹', 'angstrom' -> 'Å'"""
+    text = text.strip()
+    if unit_of(text):
+        return unit_of(text)
+    text = re.sub(r'\b(A|ang|angstroms?)\b', 'Å', text)
+    text = re.sub(r'\b(deg|degrees?)\b', '°', text)
+    text = re.sub(r'\b[uμ](?=(m|s|M|L|g)\b)', 'µ', text)
+    return re.sub(r'(?<=[^\W\d_)])\s?\^?\{?([-−+]?\d+)\}?|(?<=\b10)\^\{?([-−+]?\d+)\}?', lambda m: ''.join(HIGH[c] for c in (m[1] or m[2]).replace('-', '−')), text)
+
+
+def name_and_unit(text):
+    """'ΔG (kcal/mol)', 'ΔG / kcal mol-1' and 'dG_kcal_mol' -> ('ΔG', 'kcal/mol')"""
+    text = ' '.join(text.split())
+    for pattern in (r'(.*?\S)(\s*)[(\[{]([^()\[\]{}]+)[)\]}]', r'(.*?\S)(\s+)/\s+(.+)', r'(.*?\S)()[,;]\s+(.+)', r'(?i)(.*?[^\W_])([ _])(kcal[ _/]?mol|kj[ _/]?mol|kcal|kj|ev|mev|hartree|ns|ps|fs|nm|ang|angstrom)'):
+        m = re.fullmatch(pattern, text)
+        if m and is_unit(m[3].replace('_', '/'), m[1]) and (m[2] or len(m[3]) > 1 or m[3] in '%°Å'):          # not CCSD(T)
+            return name_of(m[1]), tidy_unit(m[3].replace('_', '/'))
+    return name_of(text), ''
+
+
+def name_of(text):
+    """The heading of a column the way it is printed."""
+    text = re.sub(r'^(dd?|(?i:delta){1,2})[ _]?(?=[GHES]($|[\W_]))', lambda m: 'Δ' * len(re.findall('(?i)delta|d', m[1])), text.strip())
+    return text.replace('_', ' ') if re.match(r'[^\W\d_]{3,}_', text) else text
+
+
+def numeral(s, comma=False):
+    """The number that a cell holds, or None. comma: 1,5 is one and a half."""
+    s = s.strip()
+    if s[-1:].isdecimal() and '_' not in s and not comma:
+        try:
+            x = float(s)
+            return x if math.isfinite(x) else None
+        except ValueError:
+            pass
+    s = re.sub('[−–]', '-', s)
+    m = re.fullmatch(r'(.*\d[.,]?)\s*[×x*·]\s*10\s*(?:(?:\^|\*\*)?\s*\(?([-+]?\d+)\)?|([⁺⁻]?[⁰¹²³⁴-⁹]+))', s)
+    if m:                                                       # 1.2 × 10^-5
+        s = m[1] + 'e' + (m[2] or m[3].translate(DOWN))
+    s = re.sub(r'(?<=\d)[%s](?=\d{3}(?!\d))' % ('.' if comma else ','), '', s)                    # 12,345.6
+    s = s.replace(',', '.') if comma else s
+    x = real(s) if re.fullmatch(r'[-+]?(\d+\.?\d*|\.\d+)([eEdD][-+]?\d+)?', s) else math.inf
+    return x if math.isfinite(x) else None
+
+
+def in_cell(s, comma=False):
+    """(value, error, unit) of a cell such as '12.3', '12.3 ± 0.4', '12.3(4)' or '45 %'. Without a number the value is None."""
+    x = numeral(s, comma)
+    if x is not None or not re.search(r'\d', s):
+        return x, None, ''
+    s, unit = s.strip(), ''
+    for m in re.finditer(r'(?<=[\d.)])\s*(?=[^\d\s.,)(])', s):
+        if is_unit(s[m.end():]):
+            s, unit = s[:m.start()], tidy_unit(s[m.end():])
+            break
+    m = re.fullmatch(r'(.*\d\.?)\s*(?:±|\+/[-−–]|\+[-−])\s*(\S+)', s) or re.fullmatch(r'(.*\d)\s+\((\d*[.,]\d+)\)', s)
+    if m:
+        x, e = numeral(m[1], comma), numeral(m[2], comma)
+        return (x, e, unit) if x is not None and e is not None else (None, None, '')
+    m = re.fullmatch(r'(.*\d)\((\d{1,2})\)', s)                 # the error of the last digits
+    if m and numeral(m[1], comma) is not None:
+        return numeral(m[1], comma), int(m[2]) * 10. ** -len(re.split('[.,]', m[1] + '.')[1]), unit
+    return numeral(s, comma), None, unit
+
+
+def cut(lines, d):
+    """[(line number, text, cells)] of numbered lines, cut at a sign."""
+    out, at = [], 0
+    reader = csv.reader(((x.strip().replace('\t', ' ') if d == ' ' else x) + '\n' for _, x in lines), delimiter=d, skipinitialspace=True)
+    try:
+        for cells in reader:
+            cells = [c.strip() for c in cells]
+            if any(cells):
+                out.append((lines[at][0], lines[at][1].strip(), cells))
+            at = reader.line_num
+    except csv.Error:
+        return []
+    return out
+
+
+def read_table(path):
+    """The table in a CSV file or in any other with columns. An InputError says why there is none."""
+    called = os.path.basename(path)
+    lines = [(n, x) for n, x in enumerate(re.split('\r\n|\r|\n', decoded(path)), 1) if x.strip()]
+    asked = re.fullmatch(r'\s*"?sep=(.)"?[;,]*\s*', lines[0][1]) if lines else None          # a line for Excel
+    lines, rest = lines[bool(asked):], 0
+    for i, (n, x) in enumerate(lines):
+        if x.strip() == '&' and i:                              # GROMACS begins another table
+            lines, rest = lines[:i], n if i + 1 < len(lines) else 0
+            break
+    aside, kept = [], []
+    for x in lines:
+        (aside if re.match(r'\s*"?(#|@|//)', x[1]) else kept).append(x)
+    if not any(re.search(r'\d', x) for _, x in kept):           # the names of the rows begin like a comment: #1, #2
+        kept, aside = lines, []
+
+    def width(d):
+        """The number of columns that most rows have, if some of them hold numbers."""
+        some = [c for _, _, c in cut(kept[:200], d)]
+        n, wide = max(((v, k) for k, v in Counter(map(len, some)).items() if k > 1), default=(0, 0))
+        numbers_ = sum(any(in_cell(x)[0] is not None or in_cell(x, True)[0] is not None for x in c) for c in some if len(c) > 1)
+        return wide if n >= .5 * len(some) and numbers_ >= (.5 if d == ' ' else .2) * n else 0          # words of a text are cut at spaces too
+
+    d = asked.group(1) if asked else next((x for x in '\t;,| ' if width(x)), '')
+    rows = cut(kept, d) if d else []
+    if not rows:
+        raise InputError('%s holds no table: there are no columns with numbers.' % called)
+    comma = not any(re.fullmatch(r'[-+−]?\d*\.\d+', x) for *_, c in rows for x in c) and any(
+        re.fullmatch(r'[-+−]?\d*,\d+([eE][-+]?\d+)?', x) and (d != ',' or not re.fullmatch(r'[-+−]?\d{1,3}(,\d{3})+', x)) for *_, c in rows for x in c)
+    full = lambda c: any(x is not None and (e is not None or not unit) for x, e, unit in (in_cell(y, comma) for y in c))
+    if not any(full(c) for *_, c in rows):                      # numbers with a unit may also be the names of columns: 298 K, 310 K
+        full = lambda c: any(in_cell(x, comma)[0] is not None for x in c)
+    k = next((i for i, (*_, c) in enumerate(rows) if full(c)), None)
+    lame = lambda x: x and x.lower() in NOTHING or re.fullmatch(r'\W*\d[\d.,eE+-]*\W*', x)          # <0.1 or n/a, in a row without other numbers
+    heads = [i for i in range(k) if any(rows[i][2][1:]) and not any(map(lame, rows[i][2][1:]))]
+    head, second, start = [], [], k
+    if heads:
+        start, head = heads[-1] + 1, rows[heads[-1]][2]
+        bare = [re.sub(r'^[(\[]|[)\]]$', '', x) for x in head]
+        if len(heads) > 1 and all(not x or is_unit(x, y) for x, y in zip(bare, rows[heads[-2]][2])):
+            head, second = rows[heads[-2]][2], bare
+    for i in range(k + 1, len(rows)):                           # words in all columns, after a gap or for the second time
+        n, _, c = rows[i]
+        if sum(map(bool, c)) > 1 and not full(c) and (c == head or n - rows[i - 1][0] > 1):
+            rows, rest = rows[:i], n
+            break
+    data = rows[start:]
+    wide = max(i for *_, c in data for i, x in enumerate(c, 1) if x)
+    said = {m[1]: grace(m[2]) for m in (re.match(r'\s*@\s*(title|[xy]axis\s+label|s\d+\s+legend)\s+"(.*)"', x) for _, x in aside) if m}
+    said = {' '.join(k.split()): v for k, v in said.items()}
+    if not heads and 'xaxis label' in said:
+        name, unit = name_and_unit(said.get('yaxis label', ''))
+        head = [said['xaxis label']] + [said.get('s%d legend' % i, name) for i in range(wide - 1)]
+        second = [''] + [unit] * (wide - 1)
+    elif not heads:
+        head = heading_aside([x for n, x in aside if n < data[0][0]], d, wide)
+    title = next((c[0] for *_, c in rows[:heads[0] if heads else k] if c[0] and not any(c[1:]) and len(c[0]) < 200), said.get('title', ''))
+    cells = [[c[i] if i < len(c) else '' for *_, c in data] for i in range(wide)]
+    columns = []
+    for i, column in enumerate(cells):
+        called_ = head[i] if i < len(head) else ''
+        got = [in_cell(x, comma) for x in column]
+        real_, numbers_ = sum(x.lower() not in NOTHING for x in column), sum(g[0] is not None for g in got)
+        if not real_:
+            continue
+        name, unit = name_and_unit(called_)
+        if i < len(second) and second[i] and not unit:
+            unit = tidy_unit(second[i])
+        numeric = numbers_ and numbers_ >= (real_ if i == 0 else .5 * real_)
+        if numeric and not unit and len({g[2] for g in got if g[0] is not None}) == 1:
+            unit = next(g[2] for g in got if g[0] is not None)
+        errors = [g[1] for g in got] if numeric and any(g[1] is not None for g in got) else None
+        typed = [re.match(r'[^\d%s]*[\d%s]*[%s](\d*)(?:[eEdD]([-+]?\d+))?' % ((',', '.', ',') if comma else ('.', ',', '.')), x) for x in column[:1000]] if numeric else []
+        columns.append(Column(called_, name or 'Column %d' % (i + 1), unit, column, [g[0] for g in got] if numeric else None, errors, max([len(m[1]) - int(m[2] or 0) for m in typed if m] or [0]), i + 1))
+    x = columns[0]
+    if len(columns) > 2 and x.values and x.head.lower() in ('', 'unnamed: 0') and x.values in ([float(n) for n in range(a, len(data) + a)] for a in (0, 1)):
+        columns = columns[1:]                                   # the numbers of the rows, as pandas writes them
+    return Sheet(path, title, columns, [n for n, *_ in data], [x for _, x, _ in data], ['%s holds another table from line %d on, which was not read.' % (called, rest)] if rest else [])
+
+
+def grace(text):
+    """The label of a GROMACS plot without its codes: 'kJ mol\\S-1\\N' -> 'kJ mol-1'"""
+    text = re.sub(r'\\x(.)', lambda m: dict(zip('DabgdefyqmstwlxrpSW', 'ΔαβγδεφψθµστωλξρπΣΩ')).get(m[1], m[1]), text)
+    return re.sub(r'\\(f\{[^}]*\}|.)', '', re.sub(r'\\s(.*?)\\N', r'_\1', text))
+
+
+NO_TABLE = re.compile(r'(?i)\.(xyz|pdb|gro|cif|inp|com|gjf|mol2?|sdf|cube?|f?chk|gbw|hess|molden|wfn|py|sh|json|ya?ml|html?|docx?|pdf|png|jpe?g|svg|zip|tar)(\.gz)?$')
+ENERGY_NAMES = (('G', r'g|gibbs|(gibbs ?)?(free ?)?energ(y|ies)(?<!^energy)(?<!^energies)|pmf|깁스 ?(자유 ?)?(에너지)?|자유 ?에너지'), ('H', r'h|enthalp(y|ies)|엔탈피'),
+                ('E0', r'e0|e ?\+ ?zpe|e ?\(zpe\)|e ?zpe|zpe[- ]corrected energ(y|ies)'), ('E', r'e|((electronic|scf|total|single[- ]point) )?energ(y|ies)|e ?(el|elec|scf|tot|dft)|(전자 ?)?에너지'))
+STATE_NAMES = r'(?i)(stationary )?(points?|states?|structures?|species|steps?|intermediates?|geometr(y|ies)|names?|labels?|id)|상태|구조|이름|Column 1'
+
+
+def energy_key(name):
+    """'dG' for 'ΔG' and 'relative free energy', 'G' for 'Gibbs energy', nothing for 'ΔG‡' and 'binding energy'"""
+    text = re.sub(r'\s*\(?298(\.15)?( ?k)?\)?$|[°º]', '', ' '.join(name.lower().split()))
+    bare = re.sub(r'^([δ∆] ?|rel(ative|\.)? )|[ (]+rel(ative|\.)?\)?$', '', text)
+    key = next((k for k, words in ENERGY_NAMES if re.fullmatch(words, bare)), '')
+    return key and 'd' * (bare != text) + key
+
+
+def states_of(t, asked=''):
+    """(names, {key: column}, type) if the rows of a table are states with energies, otherwise None. asked: the type that the input wants."""
+    first, energies = t.columns[0], {}
+    for c in t.columns[1:]:
+        k = energy_key(c.name) if c.values else ''
+        if k and (c.unit in UNITS or c.unit in ('hartree', '')):
+            energies.setdefault(k, c)
+    energies = {k: c for k, c in energies.items() if k[0] != 'd' or k[1:] not in energies}
+    alike = next((x for x in ALIKE if re.fullmatch('(?i)%s?' % x, first.name)), '')
+    places = [find_place(x) for x in first.cells if x]
+    kinds = {x.kind for x in places}
+    path = re.fullmatch(STATE_NAMES, first.name) and ('ts' in kinds or kinds >= {'start', 'end'}) and all((x.number or 0) < 30 for x in places)         # R220 and P45 are residues
+    return ([x or 'line %d' % n for x, n in zip(first.cells, t.at)], energies, asked or alike) if energies and (asked or alike or path) else None
+
+
+def set_of(t, names, energies, kind):
+    """The input for a set of states whose numbers are in a table, and what has none."""
+    states, left, seen, main = [], [], Counter(), next(iter(energies)).lstrip('d')
+    for k, name in enumerate(names):
+        place = '%s#%d' % (t.path, t.at[k])
+        if all(c.values[k] is None for c in energies.values()):
+            left.append(Left(place, '%s has no %s' % (name, ENERGIES[main]), None))
+            continue
+        seen[name] += 1
+        states.append({'label': name if seen[name] < 2 else '%s (%d)' % (name, seen[name]), 'files': [place]})
+    out = {'name': t.title or stem_of(t.path), 'states': states}
+    unit = next((c.unit for c in energies.values() if c.unit in UNITS), '')
+    return dict(out, **{k: v for k, v in (('unit', unit), ('type', kind)) if v}), left
+
+
+def stem_of(path):
+    """'free_energy.csv' -> 'free energy'"""
+    return re.sub(r'(?i)\.(gz|csv|tsv|xvg|dat|txt|out)\b', '', os.path.basename(path)).replace('_', ' ')
+
+
+PLOTS = ('line', 'points', 'bars', 'none')
+ERROR = (r'(?:err(?:ors?)?|s\.? ?d\.?|s\.? ?e\.?(?: ?m\.?)?|std\.?(?: ?(?:err(?:or)?|dev(?:iation)?)\.?)?|st\.? ?dev\.?|standard (?:deviation|error)|uncertaint(?:y|ies)|unc|sigma|σ|±|\+ ?/ ?-|\+-|'
+         r'95 ?% ?ci|ci(?: ?95 ?%?)?|오차|표준 ?편차)')
+NAMED_ROWS = (r'(?i)(entry|no\.?|nr\.?|number|compounds?|variants?|mutants?|ligands?|systems?|methods?|conformers?|isomers?|structures?|states?|molecules?|species|samples?|names?|labels?|id|models?|runs?|sites?|'
+              r'화합물|구조|이름|번호)')
+
+
+def bare(text):
+    """Letters and digits only, to compare names."""
+    return re.sub(r'[\W_]', '', text.lower())
+
+
+def error_of(name):
+    """What a column is the error of: 'pmf' for 'PMF err' and 'σ(PMF)', nothing for 'error' alone. None if it is no error."""
+    text = name.lower().replace('_', ' ').replace('−', '-')
+    if re.fullmatch(ERROR, text):
+        return ''
+    m = re.fullmatch(r'(.+?)[ (\[]+%s[)\]]?' % ERROR, text) or re.fullmatch(r'%s[ (\[]+(.+?)[)\]]?' % ERROR, text)
+    return bare(m[1]) if m else None
+
+
+TIME = re.compile(r'(?i:(simulation |elapsed )?(time|steps?|frames?|cycles?|iterations?|epochs?))|t|시간|스텝|프레임')
+TIME_UNITS = 'fs ps ns µs ms s min h d step steps frame frames'.split()
+
+
+class Plot:
+    """A figure from columns of numbers that are no energies of states: curves, points, or a row for every name. Every column of ys knows its table, its x and its rows."""
+
+    def __init__(self, kind, x, ys, name='', axis=''):
+        self.kind, self.x, self.ys, self.axis = kind, x, ys, axis
+        self.sheets = list(dict.fromkeys(y.table for y in ys))
+        self.checks = [c for t in self.sheets for c in t.notes]
+        for y in ys:
+            y.rows = [k for k, v in enumerate(y.values) if v is not None and (kind not in ('line', 'points') or y.x.values[k] is not None)]
+        self.name = name or self.sheets[0].title or self.words()
+
+    def words(self):
+        """'PMF against CV', 'kcat and Km by Variant'"""
+        what = join([y.name for y in self.ys]) if len(self.ys) < 4 and all(y.head for y in self.ys) else stem_of(self.sheets[0].path)
+        return '%s %s %s' % (what, 'against' if self.kind in ('line', 'points') else 'by', self.x.name) if self.x.head else what
+
+    @property
+    def timed(self):
+        return self.x.unit in TIME_UNITS if self.x.unit else bool(TIME.fullmatch(self.x.name))
+
+    @functools.cached_property
+    def turns(self):
+        """The maxima and minima of every curve, if there are few enough to talk about them."""
+        if self.kind != 'line' or self.timed or len(self.ys) > 3:
+            return []
+        out = [turning_points(y) for y in self.ys]
+        return out if all(len(x) < 10 for x in out) else []
+
+
+Turn = namedtuple('Turn', 'row sign word')
+
+
+def least_turn(y):
+    """Rises and falls below this are noise: 5 % of the range, or twice the usual error."""
+    v, errors = [y.values[k] for k in y.rows], sorted(y.errors[k] for k in y.rows if y.errors and y.errors[k] is not None)
+    return max(.05 * (max(v) - min(v)), 2 * errors[len(errors) // 2] if errors else 0)
+
+
+def full_turn(y):
+    """Whether a curve goes around in a circle, so that its ends are one point."""
+    x = [y.x.values[k] for k in y.rows]
+    return y.x.unit == '°' and max(x) - min(x) >= 340 and abs(y.values[y.rows[x.index(max(x))]] - y.values[y.rows[x.index(min(x))]]) <= least_turn(y)
+
+
+def turning_points(y):
+    """The maxima and minima of a curve from left to right. A high end is a wall and no maximum: it only counts if there is nothing between the ends."""
+    rows, least, closed = sorted(y.rows, key=lambda k: y.x.values[k]), least_turn(y), full_turn(y)
+    if closed:                                                  # begin and end in the lowest point
+        rows = rows[:-1] if y.x.values[rows[-1]] - y.x.values[rows[0]] > 359.99 else rows
+        k = min(range(len(rows)), key=lambda i: y.values[rows[i]])
+        rows = rows[k:] + rows[:k + 1]
+    v, out, low, high, way = [y.values[k] for k in rows], [], 0, 0, 0
+    for i, x in enumerate(v):
+        low, high = i if x < v[low] else low, i if x > v[high] else high
+        if way >= 0 and x < v[high] - least:
+            out.append((high, 1))
+            low, way = i, -1
+        elif way <= 0 and x > v[low] + least:
+            out.append((low, -1))
+            high, way = i, 1
+    if not way:
+        return []
+    out.append((high, 1) if way > 0 else (low, -1))
+    if closed:
+        return sorted((Turn(rows[i], sign, 'Maximum' if sign > 0 else 'Minimum') for i, sign in out[:-1]), key=lambda t: y.x.values[t.row])
+    done, inner = [], any(sign > 0 for _, sign in out[1:-1])
+    for n, (i, sign) in enumerate(out):
+        if sign > 0 and n in (0, len(out) - 1):
+            if inner:
+                continue
+            i = len(v) - 1 if n else 0
+        done.append(Turn(rows[i], sign, 'First point' if i == 0 else 'Last point' if i == len(v) - 1 else 'Maximum' if sign > 0 else 'Minimum'))
+    return done
+
+
+def plot_of(t, d):
+    """What a table is drawn like. d: what the input says about it."""
+    cols, called = t.columns, os.path.basename(t.path)
+
+    def column(title, ref):
+        """The one that the input means by its heading, the name without the unit, or its number."""
+        hits = [c for c in cols if c.head == ref] or [c for c in cols if bare(ref) and bare(ref) in (bare(c.name), bare(c.head))] or [c for c in cols if ref == str(c.at)]
+        if not hits:
+            raise InputError('%s has no column "%s". It has %s.' % (called, ref, listed(['"%s"' % (c.head or c.name) for c in cols], 20)))
+        return hits[0].called(title) if title else hits[0]
+
+    numbers_, words_ = [c for c in cols if c.values], [c for c in cols if not c.values]
+    errors, owned = {}, []                                      # by the column that they belong to
+    for i, c in enumerate(numbers_):
+        of = error_of(c.name)
+        if of is not None and not any(v is not None and v < 0 for v in c.values):
+            before = [o for o in numbers_[:i] if not any(o is y for y in owned)][-1:] if not of else [o for o in numbers_ if bare(o.name) == of]
+            if before:
+                errors.setdefault(id(before[0].values), c.values)
+                owned.append(c)
+    counts = cols[0].values and cols[0].values in ([float(n) for n in range(a, len(t.at) + a)] for a in (0, 1))
+    if d.get('x'):
+        x = column(*d['x'][0])
+    else:
+        x = words_[0] if words_ and (words_[0] is cols[0] or counts or len(numbers_) - len(owned) < 2) else cols[0]
+    named = x.values is None or bool(re.fullmatch(NAMED_ROWS, x.name))
+    if d.get('y'):
+        ys = [column(*y) for y in d['y']]
+    else:
+        ys = [c for c in numbers_ if c.values is not x.values and not any(c is o for o in owned) and not c.head.startswith('der_') and not (named and counts and c is cols[0])]
+    for y, (_, e) in zip(ys, d.get('error', ())):
+        errors[id(y.values)] = column('', e).values
+        ys = [c for c in ys if c.values is not errors[id(y.values)]]
+    if any(y.values is None for y in ys):
+        raise InputError('%s: the column "%s" holds no numbers.' % (called, next(y.head for y in ys if y.values is None)))
+    if not ys:
+        raise InputError('%s has no numbers to draw against %s.' % (called, x.name))
+    if named and len(ys) == 2 and ys[0].unit == ys[1].unit and len(t.at) > 3 and not set(d) & {'plot', 'x', 'y'}:
+        side = [next((n for n, w in enumerate(TOLD) if re.fullmatch(w, y.name)), 2) for y in ys]
+        if sorted(side) == [0, 1]:                              # calculated against measured
+            x, named, ys = ys[side.index(0)], False, [ys[side.index(1)]]
+            d = dict(d, plot='points')
+    kind = d.get('plot') or ('bars' if named else 'line' if in_order(x.values) else 'points')
+    if kind in ('line', 'points') and x.values is None:
+        raise InputError('%s: "plot": "%s" needs numbers for "x", and "%s" holds words.' % (called, kind, x.head or x.name))
+    for i, y in enumerate(ys):
+        ys[i] = y = copy.copy(y)
+        y.errors, y.x, y.free = errors.get(id(y.values), y.errors), x, kind in ('bars', 'none')
+    return Plot(kind, x, ys, d.get('name', ''), d.get('axis', ''))
+
+
+def in_order(values):
+    """Whether numbers only rise or only fall."""
+    v = [x for x in values if x is not None]
+    pairs = list(zip(v, v[1:]))
+    return len(set(v)) > 1 and (all(a <= b for a, b in pairs) or all(a >= b for a, b in pairs))
+
+
+def heading_aside(comments, d, wide):
+    """The names of the columns in the comments above them."""
+    for x in reversed([x for x in comments if not re.match(r'\s*#!\s*SET\b', x)]):
+        x = re.sub(r'^\s*"?(#!?\s*FIELDS\b|[#@/!]+)', '', x)
+        for names in (cut([(1, x)], d), [(1, x, re.split(r'\s+(?![(\[])', x.strip()))]):
+            names = [y for y in names[0][2] if y] if names else []
+            if len(names) == wide and not all(numeral(y) is not None for y in names):
+                return names
+    return []
 
 
 # ---------------------------------------------------------------- jobs to states
@@ -1637,6 +2138,7 @@ class State:
         self.label, self.jobs, self.group, self.files, self.checks = label, list(jobs), group, [], []
         self.others = []                         # levels of other structures with this name that were left out
         self.numbers, self.typed, self.counted, self.read = {}, {}, set(), {}      # numbers typed in, the same in hartree, which are relative, what the files say
+        self.rows = {}                           # {key: place} of the numbers that come from a table
         self.parts, self.weight, self.is_ts, self.remarks = [], 1, None, {}
         self.T, self.P = 298.15, 1.              # what the frequency jobs are chosen by, if there are several
         self.hand = False                        # one of two products called R and S
@@ -2224,7 +2726,7 @@ class Set:
         self.fixed = False                           # order given by the input
         self.found = False                           # which is the one that was found before: the window has nothing else in it yet
         self.quasi_harmonic = False
-        self.standard_state, self.wanted, self.given, self.asked, self.remarks = '1 atm', '', (), None, {}
+        self.standard_state, self.wanted, self.given, self.asked, self.remarks, self.numbers_in = '1 atm', '', (), None, {}, ''
 
     def paths(self):
         """[(name, states)]: more than one when the names say that pathways share a reactant ('endo-TS', 'exo-TS')."""
@@ -2754,12 +3256,13 @@ def checks_of(st, basic):
 # ---------------------------------------------------------------- the input: a folder, a JSON file or a dict
 
 SPEC_KEYS = ('title authors affiliation folder files sets states name type energy unit numbers_in temperature level reference standard_state '
-             'quasi_harmonic exclude left_out abstract introduction discussion conclusion acknowledgments output formats').split()
+             'quasi_harmonic exclude left_out plot x y error axis abstract introduction discussion conclusion acknowledgments output formats').split()
+TABLE_KEYS = 'name file plot x y error axis'.split()
 ENERGY_KEYS = 'E E0 H G dE dE0 dH dG'.split()
 STATE_KEYS = ['label', 'files'] + ENERGY_KEYS + ['sum', 'degeneracy', 'ts']
 SET_KEYS = 'name states type energy unit numbers_in temperature level reference standard_state quasi_harmonic'.split()
 CHOICES = {'type': ('auto', 'reaction', 'conformers', 'isomers', 'molecules', 'single'), 'energy': ('auto',) + tuple(ENERGIES), 'standard_state': ('1 atm', '1 M'),
-           'unit': tuple(UNITS), 'numbers_in': tuple(UNITS) + ('hartree',)}
+           'unit': tuple(UNITS), 'numbers_in': tuple(UNITS) + ('hartree',), 'plot': PLOTS}
 
 
 class Project:
@@ -2768,6 +3271,8 @@ class Project:
     def __init__(self, spec, base, source, text=''):
         self.spec, self.base, self.source, self.text = spec, base, source, text       # text: of the JSON file, if there was one
         self.sets, self.left, self.used, self.other, self.files = [], [], 0, 0, []
+        self.rows = {}                                          # by state of the input: {key: place} of the numbers that come from a table
+        self.tables = []                                        # figures from tables that hold no states
         self.outputs, self.made, self.notes = {}, [], []            # made: all files written
 
 
@@ -2818,6 +3323,10 @@ def value(k, v, where):
         return same[0] if same else wrong('one of ' + ', '.join(CHOICES[k]))
     if k in ('quasi_harmonic', 'ts'):
         return v if isinstance(v, bool) else wrong('true or false')
+    if k in ('x', 'y', 'error'):                                # columns: "PMF", 2, {"New name (unit)": "PMF"}, or a list of these for y and error
+        many = [y for x in (v if isinstance(v, list) and k != 'x' else [v]) for y in (x.items() if isinstance(x, dict) else [('', x)])]
+        good = many and all(isinstance(x, str) and x.strip() or isinstance(x, int) and not isinstance(x, bool) for _, x in many) and (k != 'x' or len(many) == 1)
+        return [(a, str(x)) for a, x in many] if good else wrong('the heading of a column or its number' + ', or a list of these' * (k != 'x'))
     if k == 'left_out':
         return v if isinstance(v, dict) else wrong('an object in braces { }')
     if k == 'formats' and isinstance(v, str):
@@ -2873,17 +3382,61 @@ def typed_numbers(spec, text, path):
                     x[k] = Num(v, src, unit=v.unit)
                     if not v.unit:
                         free.setdefault(k, []).append(x[k])
-        said = g.get('numbers_in') or spec.get('numbers_in')
-        unit = said or g.get('unit') or spec.get('unit') or 'kcal/mol'
-        below = {k: v for k, v in free.items() if k in ENERGIES and max(v) < 0 and not said}
-        large = {k for k, v in below.items() if min(v) <= -5}
-        exact = max([len(plain_number(x).rpartition('.')[2]) for v in below.values() for x in v if x % 1] or [0])
-        total = large if exact > 3 else set()                   # total energies in hartree are negative and have many decimals
-        if set(below) - total and (exact > 3 or exact == 3 and large):
-            g['doubt'] = 'The numbers typed in are negative and were read as relative energies in %s. If they are total energies, say "numbers_in": "hartree".' % unit
-        for k, v in free.items():
-            for x in v:
-                x.unit = 'hartree' if k in total else unit
+        guess_units(g, spec, free)
+
+
+def guess_units(g, spec, free):
+    """Units for numbers that came without: {key: numbers} of one set. Returns the unit of relative numbers, and whether some were read in it."""
+    said = g.get('numbers_in') or spec.get('numbers_in')
+    unit = said or g.get('unit') or spec.get('unit') or 'kcal/mol'
+    below = {k: v for k, v in free.items() if k in ENERGIES and max(v) < 0 and not said}
+    large = {k for k, v in below.items() if min(v) <= -5}
+    exact = max([len(plain_number(x).rpartition('.')[2]) for v in below.values() for x in v if x % 1] or [0])
+    total = large if exact > 3 else set()                       # total energies in hartree are negative and have many decimals
+    if set(below) - total and (exact > 3 or exact == 3 and large):
+        g['doubt'] = 'The numbers typed in are negative and were read as relative energies in %s. If they are total energies, say "numbers_in": "hartree".' % unit
+    for k, v in free.items():
+        for x in v:
+            x.unit = 'hartree' if k in total else unit
+    return unit, not said and bool(set(free) - total)
+
+
+def take_rows(g, spec, p, sheets):
+    """A set of the input with the numbers of the rows that its states name: 'energies.csv#3' is line 3, 'energies.csv' the row with the name of the state."""
+    states, free, unsure = [], {}, []
+    for x in g.get('states', ()):
+        rest, x = [], x if isinstance(x, str) else dict(x)
+        for name in x.get('files', ()) if isinstance(x, dict) else ():
+            full = os.path.normpath(os.path.join(p.root, name))
+            t = sheets.get(full if os.path.isfile(full) else file_of(full))
+            if not t:
+                rest.append(name)
+                continue
+            names, energies, _ = states_of(t, 'any') or ((), {}, '')
+            line = int(full.rpartition('#')[2]) if full not in sheets else 0
+            hits = [k for k, n in enumerate(t.at) if n == line or not line and names and re.sub(r'[\W_]', '', names[k].lower()) == re.sub(r'[\W_]', '', x['label'].lower())]
+            typed = {k.lstrip('d') for k in x if k in ENERGY_KEYS}
+            found = {k: t.num(c, hits[0]) for k, c in energies.items() if hits and c.values[hits[0]] is not None}
+            if not found:
+                raise InputError('%s: %s has no %s.' % (x['label'], os.path.basename(t.path), 'numbers in line %d' % line if line or hits else 'row called "%s"' % x['label']))
+            for k, v in found.items():
+                if k.lstrip('d') not in typed:                  # a number next to it takes its place
+                    x[k] = v
+                    p.rows.setdefault(id(x), {})[k] = '%s#%d' % (t.path, t.at[hits[0]])
+                    if not v.unit:
+                        free.setdefault(k, []).append(v)
+                        unsure += [t] * (t not in unsure)
+        if isinstance(x, dict) and 'files' in x:
+            x['files'] = rest
+            if not rest:
+                del x['files']
+        states.append(x)
+    g = dict(g, states=states) if 'states' in g else g
+    if free:
+        unit, guessed = guess_units(g, spec, free)
+        if guessed and 'doubt' not in g:
+            g['doubt'] = '%s names no unit, so the numbers were read as %s. If that is wrong, write the unit into the heading of the column, as in "G (kJ/mol)".' % (listed(os.path.basename(t.path) for t in unsure), unit)
+    return g
 
 
 def plain_number(x):
@@ -2963,12 +3516,14 @@ def build(p, reader):
     closed = []
     if 'folder' in spec:
         p.files = files_below(root, closed)
+    named = set()                                               # files that are asked for by name, or by the end of it
     if 'files' in spec:
         for g in spec['files']:
             hit = matching(None, g, root)
             if not hit:
                 raise InputError('No file matches "%s".' % g)
             p.files += [f for f in hit if f not in p.files]
+            named |= set(hit) if re.search(r'\.\w+$|^[^*?]+$', os.path.basename(g)) and hit != files_below(os.path.join(root, g)) else set()
         if 'folder' not in spec and p.files:
             p.root = root = os.path.commonpath([os.path.dirname(f) for f in p.files])
     if not p.files:                                             # states may point at files directly
@@ -2983,14 +3538,22 @@ def build(p, reader):
 
     out = matching(p.files, spec.get('exclude', ()), root)
     p.left = [Left(f, 'excluded by the input', None) for f in out] + [Left(e.filename, 'cannot be opened (%s)' % e.strerror, None) for e in closed]
-    jobs, reader.done, reader.total = [], 0, len(p.files)
+    jobs, sheets, bad, reader.done, reader.total = [], {}, {}, 0, len(p.files)
+    named |= {f for x in wanted if isinstance(x, dict) for g in x.get('files', ()) for f in matching(p.files, g, root)}
     for f in p.files:
         got = None if f in out else reader(f)
-        if got is None:
+        if got is not None:
+            jobs += got[0]
+            p.left += got[1]
+        elif f not in out and (f in named and not NO_TABLE.search(f) or TABLE.search(f)):
+            try:
+                sheets[f] = reader.table(f)
+            except InputError as e:
+                bad[f] = str(e)
+        else:
             p.other += f not in out
-            continue
-        jobs += got[0]
-        p.left += got[1]
+    listed_ = [take_rows(g, spec, p, sheets) for g in listed_]
+    wanted = [x for g in listed_ for x in g.get('states', ())]
 
     own, taken = {}, set()                                      # the structures of the entries that name their files
     for x, level in [(x, g.get('level', '')) for g in listed_ for x in g.get('states', ())]:
@@ -3029,6 +3592,28 @@ def build(p, reader):
         p.left += left
         p.sets.sort(key=lambda g: natural(g.name))
 
+    rows = {v for x in p.rows.values() for v in x.values()}
+    taken = {file_of(f) for f in rows}
+    for f, t in sheets.items():                                 # tables that no state of the input names
+        kind = spec.get('type', '')
+        found = states_of(t, '' if kind == 'auto' else kind) if f not in taken else None
+        if f in taken:
+            p.left += [Left('%s#%d' % (f, n), 'not in the list of states', None) for n in t.at if '%s#%d' % (f, n) not in rows]
+        elif found and (f in named or not jobs and not listed_):
+            d, left = set_of(t, *found)
+            d = take_rows(dict(d, **{k: spec[k] for k in SET_KEYS if k in spec and k not in ('name', 'states', 'reference')}), spec, p, sheets)
+            g = listed_set(d, [], own, p)
+            starts = [find_place(s.label).kind == 'start' for s in g.states]
+            g.fixed = starts[0] or True not in starts
+            g.checks += t.notes
+            more = [c.name for c in t.columns[1:] if c not in found[1].values()]
+            if more:
+                g.checks.append('The column%s %s of %s %s not in this paper.' % ('s' * (len(more) > 1), listed(more), os.path.basename(f), 'are' if len(more) > 1 else 'is'))
+            p.sets.append(g)
+            p.left += left
+        elif f in named or not jobs and not listed_:
+            p.tables.append(plot_of(t, {k: spec[k] for k in TABLE_KEYS if k in spec and k not in ('name', 'file')}))
+
     zero = spec.get('reference')
     if zero and not any(same_name(s.label, zero) for g in p.sets for s in g.states):
         raise InputError('The reference "%s" is not one of the states: %s' % (zero, ', '.join(s.label for g in p.sets for s in g.states)))
@@ -3060,10 +3645,12 @@ def build(p, reader):
         p.sets.remove(g)
         p.left += [Left(j.place, 'no energy at ' + g.wanted, None) for s in g.basic() for j in s.jobs]
     p.sets = [g for g in p.sets if g.states]
-    if not p.sets and not p.left:
+    if bad and not p.sets and not p.tables and not p.left:
+        raise InputError(next(iter(bad.values())))
+    if not p.sets and not p.tables and not p.left:
         raise InputError('%s in %s is %s output of Gaussian, ORCA, NWChem, Psi4, QUICK or xTB.' % (
             ('The one file', root, 'not an') if len(p.files) == 1 else ('None of the %d files' % len(p.files), root, 'an')))
-    if not p.sets:
+    if not p.sets and not p.tables:
         raise InputError('No finished calculation found in %s. Left out: %s' % (root, '; '.join('%s (%s)' % (os.path.basename(l.file), l.why) for l in p.left[:5])))
     for g in p.sets:                                            # single points nobody asked for
         if g.recipe:
@@ -3097,7 +3684,7 @@ def listed_set(d, pool, own, p):
     for k in ('type', 'energy', 'unit', 'reference', 'standard_state', 'quasi_harmonic'):
         if d.get(k):
             setattr(g, k, d[k])
-    g.T, g.wanted = float(d['temperature']) if d.get('temperature') else None, d.get('level', '')
+    g.T, g.wanted, g.numbers_in = float(d['temperature']) if d.get('temperature') else None, d.get('level', ''), d.get('numbers_in', '')
     made, summed, rows = {}, set(), [x if isinstance(x, dict) else {'label': x} for x in d.get('states', ())]
     total = {a for a in ENERGIES if all(x[a] < 0 and x[a].unit == 'hartree' for x in rows if a in x)}
     for x in rows:
@@ -3115,7 +3702,7 @@ def listed_set(d, pool, own, p):
                                  'State "%s" has no number and no "files".' % x['label'])
             s = hits[0]
         s = s.again(x['label']) if s else State(x['label'])
-        s.numbers, s.remarks = numbers, remarks(x)
+        s.numbers, s.remarks, s.rows = numbers, remarks(x), p.rows.get(id(x), {})
         for k, v in numbers.items():
             a = k.lstrip('d')
             if k[0] == 'd' or a not in total:
@@ -3176,7 +3763,16 @@ def is_wide(c):
 
 
 def text_width(s, size):
-    return size * sum(.3 if c in "iljtfrI.,:;'|!()[] -" else .85 if c in 'mwMW@%' else .69 if c.isupper() else 1. if is_wide(c) else .55 for c in plain(s))
+    return size * sum(.3 if c in "iljtfrI.,:;'|!()[] -" else .85 if c in 'mwMW@%' else .69 if c.isupper() else 1. if is_wide(c) or c == '…' else .55 for c in plain(s))
+
+
+def cut_text(s, size, most):
+    """A name in the room there is."""
+    if text_width(s, size) > most:
+        while s and text_width(s + '…', size) > most:
+            s = s[:-1]
+        s = s.rstrip() + '…'
+    return s
 
 
 def wrap(s, size, most):
@@ -3202,9 +3798,11 @@ def svg(w, h, body):
             'fill="%s">%s</svg>' % (w, h, w, h, INK, ''.join(body)))
 
 
-def ticks(lo, hi, most=6):
+def ticks(lo, hi, most=6, unit=''):
     step = 10 ** math.floor(math.log10((hi - lo) / most))
     by = next(k for k in (1, 2, 2.5, 5, 10) if (hi - lo) / (k * step) <= most)
+    if unit == '°' and 10 < hi - lo <= 720:                     # parts of a turn
+        step, by = 1., next(k for k in (5, 10, 15, 30, 45, 60, 90, 180) if (hi - lo) / k <= most)
     step *= by
     k = math.ceil(lo / step - 1e-9)
     out = []
@@ -3214,12 +3812,23 @@ def ticks(lo, hi, most=6):
     return out, max(0, -math.floor(math.log10(step) + 1e-9)) + (by == 2.5 and step < 10)
 
 
-def y_axis(x, top, bottom, lo, hi, title, scale):
-    out, (at, digits) = [line(x, top, x, bottom, INK)], ticks(lo, hi)
-    for v in at:
+def y_axis(x, top, bottom, lo, hi, title, scale, at=8, unit=''):
+    out, (values, digits) = [line(x, top, x, bottom, INK)], ticks(lo, hi, unit=unit)
+    for v in values:
         out += [line(x - 3, scale(v), x, scale(v), INK), words(x - 5, scale(v) + 2.6, show(v, digits), 7.5, 'end')]
     mid = (top + bottom) / 2
-    return out + [words(8, mid, title, 8, extra='transform="rotate(-90 8 %.1f)"' % mid)]
+    return out + ([words(at, mid, title, 8, extra='transform="rotate(-90 %g %.1f)"' % (at, mid))] if title else [])
+
+
+def x_axis(y, left, right, lo, hi, title, scale, unit=''):
+    out, (values, digits) = [line(left, y, right, y, INK)], ticks(lo, hi, 6 if right - left > 120 else 4, unit)
+    if len(values) > 1:                                         # as many numbers as there is room for
+        wide = max(text_width(show(v, digits), 7.5) for v in values) + 4
+        values = values[::next(n for n in range(1, len(values) + 1) if n * (scale(values[1]) - scale(values[0])) > wide or n == len(values))]
+    for v in values:
+        half, at = text_width(show(v, digits), 7.5) / 2, scale(v)
+        out += [line(at, y, at, y + 3, INK), words(min(max(at, half), right + 5 - half), y + 11, show(v, digits))]
+    return out + ([words((left + right) / 2, y + 22, title, 8)] if title else [])
 
 
 def draw_profile(st, marks):
@@ -3530,6 +4139,298 @@ def draw_structures(st, marks, most=80):
         if s.dE is not None:
             out.append(words(x, y + 9, marks.mark(s.dE, show(s.dE, decimals(st))), 7.5))
     return Figure('structures', svg(W, tall * math.ceil(len(views) / across), out), W == WIDE)
+
+
+DASHES = ('', 'stroke-dasharray="5 2.5"', 'stroke-dasharray="1.6 2"')
+FEW, LEGEND = 30, 9                                             # points that are shown as such, and curves that can be told apart
+
+
+def extent(values, room=.06, zero=True):
+    """The range of an axis. It begins at zero if the values come close to it."""
+    lo, hi = min(values), max(values)
+    if hi - lo <= 1e-9 * max(abs(lo), abs(hi)):
+        half = abs(lo) / 10 or 1.
+        return lo - half, hi + half
+    a = 0. if zero and 0 <= lo < .35 * hi else lo - room * (hi - lo)
+    return a, 0. if zero and 0 >= hi > .35 * lo else hi + room * (hi - lo)
+
+
+def scaled(lo, hi, name, unit):
+    """(factor, title) for an axis: 120000 and 0.00003 leave their power of ten to the title."""
+    most = max(abs(lo), abs(hi))
+    e = 3 * math.floor(math.log10(most) / 3 + 1e-9) if most and not .01 <= most < 1e5 else 0
+    unit = ' '.join(x for x in ('10' + small('^{%s}' % show(e, 0)) if e else '', unit) if x)
+    return 10. ** -e, '%s (%s)' % (name, unit) if unit and name else name or unit
+
+
+ITEM = re.compile(r'(?i)(window|run|replica|rep|chain|trial|set|sample|model|state|system|traj(ectory)?|md|sim(ulation)?|copy|residue|res|mol(ecule)?|protein|(mono|proto|di)mer|subunit|seed|series|'
+                  r'path(way)?|variant|mutant|compound|ligand|site|step|column|exp|file|level|k|t)s?')        # such names count the curves, they do not say what is drawn
+
+
+def shared_words(ys):
+    """What curves with one axis have in common: 'PMF' for 'PMF WT' and 'PMF H7R'."""
+    split_ = [y.name.split() for y in ys]
+    front = [w[0] for w in itertools.takewhile(lambda w: len(set(w)) == 1, zip(*split_))]
+    back = [w[0] for w in itertools.takewhile(lambda w: len(set(w)) == 1, zip(*[x[::-1] for x in split_]))][::-1]
+    both = ' '.join(front or back)
+    return both if both and not ITEM.fullmatch(both) else 'Energy' if ys[0].unit in UNITS else ''
+
+
+def panels_of(ys):
+    """Columns that can share an axis: they have the same unit, and none of them is flat next to another."""
+    out = []
+    for y in ys:
+        v = [y.values[k] for k in y.rows]
+        lo, hi = min(v), max(v)
+        for g in out:
+            a, b = min(lo, g[1]), max(hi, g[2])
+            alike_ = b - a <= 6 * max(hi - lo, g[2] - g[1]) if y.unit else max(abs(a), abs(b)) <= 5 * max(abs(x) for x in (lo, hi)) and max(abs(a), abs(b)) <= 5 * max(abs(g[1]), abs(g[2]))
+            if g[0][0].unit == y.unit and alike_:
+                g[0].append(y)
+                g[1:] = a, b
+                break
+        else:
+            out.append([[y], lo, hi])
+    return [g[0] for g in out]
+
+
+def thin(points, slices):
+    """The lowest and the highest of the points in each of so many slices: more cannot be seen in print."""
+    if len(points) <= 2 * slices:
+        return points
+    out, each = [], len(points) / slices
+    for k in range(slices):
+        part = points[int(k * each):int((k + 1) * each)]
+        out += sorted({min(part, key=lambda p: p[1]), max(part, key=lambda p: p[1])})
+    return out
+
+
+def marker(n, x, y, r):
+    """The sign of the nth series: a circle, a square or a triangle."""
+    c = 'fill="%s" stroke="#fff" stroke-width=".5"' % SERIES[n % 3]
+    if n < 3:
+        return '<circle cx="%.1f" cy="%.1f" r="%g" %s/>' % (x, y, r, c)
+    return '<polygon points="%s" %s/>' % (' '.join('%.1f,%.1f' % (x + a * r, y + b * r) for a, b in (((-.9, -.9), (.9, -.9), (.9, .9), (-.9, .9)) if n < 6 else ((0, -1.2), (1.1, .8), (-1.1, .8)))), c)
+
+
+def legend(ys, left, right, sign):
+    """(lines of [(x, name, sign)]) above a panel."""
+    rows, x = [[]], left
+    for n, y in enumerate(ys):
+        name = cut_text(y.name, 7.5, right - left - 20)
+        wide = 18 + text_width(name, 7.5) + 10
+        if rows[-1] and x + wide - 10 > right:
+            rows.append([])
+            x = left
+        rows[-1].append((x, name, n))
+        x += wide
+    return rows
+
+
+def curves_in(ys, marks, turns, x, y, points):
+    """What stands in one panel: bands or bars of errors, curves or points, and the numbers at maxima and minima."""
+    under, out, names, boxes = [], [], [], []
+    few, plain_ = max(len(c.rows) for c in ys) <= FEW, len(ys) > LEGEND
+    for n, c in enumerate(ys):
+        rows = c.rows if points else sorted(c.rows, key=lambda k: c.x.values[k])
+        at = [(x(c.x.values[k]), y(c.values[k])) for k in rows]
+        whole = [(x(c.x.values[k]), y(c.values[k] - c.errors[k]), y(c.values[k] + c.errors[k])) for k in rows if c.errors and c.errors[k] is not None]
+        if points:
+            if len(at) > 2000:
+                seen = {(round(a), round(b)): 'M%.1f %.1fh0' % (a, b) for a, b in at}
+                out.append('<path d="%s" fill="none" stroke="%s" stroke-width="1.4" stroke-linecap="round"/>' % (''.join(seen.values()), SERIES[0 if plain_ else n % 3]))
+                continue
+            under += [line(a, b, a, c_, SOFT[0 if plain_ else n % 3], .9) for a, b, c_ in whole]
+            out += [marker(0 if plain_ else n, a, b, 2.7 if len(at) <= 200 else 1.6) for a, b in at]
+            continue
+        if len(whole) > 1 and not plain_:
+            whole = whole[::max(1, len(whole) // 300)]
+            under.append('<polygon points="%s" fill="%s" fill-opacity=".45"/>' % (' '.join('%.1f,%.1f' % p for p in [(a, b) for a, b, _ in whole] + [(a, b) for a, _, b in whole[::-1]]), SOFT[n % 3]))
+        rough = len(at) > 100 and sum((a[1] - b[1]) * (b[1] - d[1]) < 0 for a, b, d in zip(at, at[1:], at[2:])) > len(at) / 4
+        look = 'fill="none" stroke="%s" stroke-width="%s" stroke-linejoin="round"%s' % (
+            SERIES[0 if plain_ else n % 3], '.6' if plain_ else '.8' if rough else '1.4', ' ' + DASHES[n // 3] if not plain_ and n > 2 else '')
+        out.append('<polyline points="%s" %s/>' % (' '.join('%.1f,%.1f' % p for p in thin(at, 700)), look))
+        if few and not plain_:
+            out += [marker(n, a, b, 2) for a, b in at]
+        for t in turns if len(turns) < 8 else ():
+            a, b, text = x(c.x.values[t.row]), y(c.values[t.row]), c.text(t.row)
+            half = text_width(text, 7.5) / 2
+            a = min(max(a, x.left + half + 2), x.right - half)
+            box = a - half, b - (12 if t.sign > 0 else -4), a + half, b - (4 if t.sign > 0 else -12)
+            if not any(box[0] < q[2] + 2 and q[0] < box[2] + 2 and box[1] < q[3] and q[1] < box[3] for q in boxes):
+                boxes.append(box)
+                names.append(words(a, b + (-5 if t.sign > 0 else 10.5), marks.mark(c.num(t.row), text), 7.5))
+    return under + out + names
+
+
+class Scale:
+    """From numbers to places on the page."""
+
+    def __init__(self, lo, hi, a, b):
+        self.lo, self.hi, self.a, self.b, self.left, self.right = lo, hi, a, b, min(a, b), max(a, b)
+
+    def __call__(self, v):
+        return self.a + (v - self.lo) / (self.hi - self.lo) * (self.b - self.a)
+
+
+def draw_curves(t, marks):
+    """Curves or points against numbers. A column of another unit or size gets a panel of its own."""
+    ys, points = [y for y in t.ys if y.rows], t.kind == 'points'
+    groups = panels_of(ys)[:8]
+    one, equal = len(groups) == 1, points and all(comparable(y.x, y) for y in ys)
+    W, across, xs = NARROW if one else WIDE, 1 if one else 2, [y.x.values[k] for y in ys for k in y.rows]
+    x_range, high, out, top = extent(xs, .06 if points else 0., False), 128 if one else 96, [], 4
+    if equal:
+        both = extent(xs + [y.values[k] + s * (y.errors[k] or 0 if y.errors else 0) for y in ys for k in y.rows for s in (-1, 1)], .06, False)
+        x_range, high = both, 0
+    fx, x_title = scaled(*x_range, t.x.name, t.x.unit)
+    parts = []
+    for g in groups:
+        turns = t.turns[t.ys.index(g[0])] if t.turns and len(g) == 1 else []
+        v = [y.values[k] + s * (y.errors[k] or 0 if y.errors else 0) for y in g for k in y.rows for s in (-1, 1)]
+        lo, hi = both if equal else extent(v, .13 if turns else .06, not turns)
+        fy, title = scaled(lo, hi, t.axis or g[0].name if len(g) == 1 else t.axis or shared_words(g), g[0].unit)
+        at, digits = ticks(lo * fy, hi * fy, unit=g[0].unit)
+        parts.append((g, turns, lo, hi, fy, title, max([text_width(show(a, digits), 7.5) for a in at] or [0]) + (22 if title else 9)))
+    margins = [max(p[-1] for p in parts[c::across]) for c in range(min(across, len(parts)))]
+    each = W / across
+    for r in range(0, len(parts), across):
+        row = parts[r:r + across]
+        keys = [legend(g, c * each + margins[c], (c + 1) * each - 4, points) if 1 < len(g) <= LEGEND else [] for c, (g, *_) in enumerate(row)]
+        base = top + 11 * max(map(len, keys)) + 3
+        for c, (g, turns, lo, hi, fy, title, _) in enumerate(row):
+            left, right = c * each + margins[c], (c + 1) * each - 8
+            bottom = base + (high or right - left)
+            x, y = Scale(*x_range, left, right), Scale(lo, hi, bottom, base)
+            for n, names in enumerate(keys[c]):
+                for a, name, k in names:
+                    h = top + 11 * n + 4
+                    out += [marker(k, a + 7, h, 2.7) if points else line(a, h, a + 14, h, SERIES[k % 3], 1.6, DASHES[k // 3]), words(a + 18, h + 2.6, name, 7.5, 'start')]
+            if equal:
+                out.append(line(left, bottom, right, base, HAIR))
+            elif lo < 0 < hi:
+                out.append(line(left, y(0), right, y(0), HAIR, .6))
+            last = r + c + across >= len(parts)                 # the lowest panel of its column
+            out += y_axis(left, base, bottom, lo * fy, hi * fy, cut_text(title, 8, bottom - base + 8), lambda v: y(v / fy), c * each + 8, g[0].unit)
+            out += x_axis(bottom, left, right, x_range[0] * fx, x_range[1] * fx, cut_text(x_title, 8, right - left) if last else '', lambda v: x(v / fx), t.x.unit)
+            out += curves_in(g, marks, turns, x, y, points)
+        top = bottom + 28
+    return Figure('curves', svg(W, top - 2, out), W == WIDE)
+
+
+def draw_values(t, marks, most=5):
+    """A dot for every name, and a panel for every column."""
+    sheet, ys = t.sheets[0], [y for y in t.ys if y.rows][:most]
+    rows, size = [k for k in range(len(sheet.at)) if any(k in y.rows for y in ys)], 7.5
+    first = max(12, min(130, max(text_width(t.x.cells[k], size) for k in rows))) + 8
+    W = NARROW if NARROW - first >= 88 * len(ys) else WIDE
+    step, each = 13 if len(rows) <= 12 else 11, (W - first - 16 * (len(ys) - 1)) / len(ys)
+    ranges, titles = [], []
+    for y in ys:
+        off = {k: y.errors[k] or 0 if y.errors else 0 for k in y.rows}
+        low, high = min(y.values[k] - off[k] for k in y.rows), max(y.values[k] + off[k] for k in y.rows)
+        v = [y.values[k] for k in y.rows]
+        log = min(v) > 0 and max(v) > 300 * min(v)
+        f, title = (1., y.title) if log else scaled(low, high, y.name, y.unit)
+        ranges.append((off, low, high, f, log))
+        titles.append([cut_text(x, size, each) for x in wrap(title, size, each)])
+    top = 5 + 9.5 * max(map(len, titles))
+    bottom = top + step * len(rows) + 1
+    out = [words(first - 6, top + step * (n + .5) + 2.6, cut_text(t.x.cells[k], size, first - 8), size, 'end') for n, k in enumerate(rows)]
+    for c, y in enumerate(ys):
+        a, v, (off, low, high, f, log) = first + c * (each + 16), [y.values[k] for k in y.rows], ranges[c]
+        texts = {k: y.text(k) if f == 1 else show(y.values[k] * f, min(2, max(0, y.decimals - round(math.log10(f))))) for k in y.rows}
+        zero = not log and (low <= 0 <= high or 0 < low < .5 * high or 0 > high > .5 * low)
+        lo, hi = (min(low, 0), max(high, 0)) if zero else extent([low, high], .08, False) if not log else (
+            10. ** math.floor(math.log10(min(v)) + 1e-9), 10. ** math.ceil(math.log10(max(v + [high])) - 1e-9))
+        if hi <= lo:
+            lo, hi = lo - 1, hi + 1
+        place = (lambda v: math.log10(v)) if log else (lambda v: v)
+        wide = max(text_width(x, size) for x in texts.values()) + 6
+        px = Scale(place(lo), place(hi), a + (wide if zero and low < 0 else 3), a + each - (wide if high > 0 or not zero else 3))
+        out += [words(a, 8 + 9.5 * n, w, size, 'start') for n, w in enumerate(titles[c])]
+        for n, k in enumerate(rows):
+            if k not in y.rows:
+                continue
+            h, v, e = top + step * (n + .5), y.values[k], off[k]
+            out.append(line(px(0), h, px(v), h, SOFT[0], 1.5) if zero else line(px.left, h, px(place(v)), h, HAIR, .5))
+            ends = [px(place(max(v - e, lo))), px(place(v + e))]
+            if e:
+                out += [line(ends[0], h, ends[1], h, INK, .8)] + [line(q, h - 2, q, h + 2, INK, .8) for q in ends]
+            side = -1 if zero and (v < 0 or high <= 0) else 1
+            out += ['<circle cx="%.1f" cy="%.1f" r="2.7" fill="%s"/>' % (px(place(v)), h, SERIES[0]),
+                    words(ends[side > 0] + 5 * side, h + 2.6, marks.mark(y.num(k), texts[k]), size, 'start' if side > 0 else 'end')]
+        if zero:
+            out.append(line(px(0), top - 2, px(0), bottom, HAIR))
+        out.append(line(px.left, bottom, px.right, bottom, INK))
+        at, digits = ([10. ** e for e in range(round(math.log10(lo)), round(math.log10(hi)) + 1)], 0) if log else ticks(lo * f, hi * f, 4, y.unit)
+        at = [(px(place(v if log else v / f)), '10' + small('^{%s}' % show(math.log10(v), 0)) if log else show(v, digits)) for v in at]
+        room = max(text_width(x, 7) for _, x in at) + 3 if at else 0
+        skip = next((n for n in range(1, len(at)) if n * abs(at[1][0] - at[0][0]) > room), max(1, len(at)))
+        for n, (b, text) in enumerate(at):
+            half = text_width(text, 7) / 2
+            out.append(line(b, bottom, b, bottom + 3, INK))
+            if not n % skip and a - 8 <= b - half and b + half <= min(a + each + 8, W):
+                out.append(words(b, bottom + 10.5, text, 7))
+    return Figure('values', svg(W, bottom + 13, out), W == WIDE)
+
+
+def draw_sticks(t, marks, most=4):
+    """A stick for every name in the order of the table, with the names of the five largest."""
+    ys, sheet = [y for y in t.ys if y.rows][:most], t.sheets[0]
+    rows = [k for k in range(len(sheet.at)) if any(k in y.rows for y in ys)]
+    inside = [re.findall(r'\d+', t.x.cells[k]) for k in rows]
+    counted = [int(x[0]) for x in inside if len(x) == 1 and len(x[0]) < 7]
+    numbered = len(counted) == len(rows) and all(a < b for a, b in zip(counted, counted[1:]))          # residues have numbers of their own
+    at = dict(zip(rows, counted if numbered else range(1, len(rows) + 1)))
+    out, top, high, frames = [], 6, 100 if len(ys) > 1 else 120, []
+    for y in ys:
+        v = [y.values[k] for k in y.rows]
+        lo, hi = min(v + [0.]), max(v + [0.])
+        lo, hi = lo - .12 * (hi - lo) * (lo < 0), hi + .12 * (hi - lo) * (hi > 0)
+        lo, hi = (lo, hi) if hi > lo else (-1., 1.)
+        f, title = scaled(lo, hi, y.name, y.unit)
+        values, digits = ticks(lo * f, hi * f, unit=y.unit)
+        frames.append((y, lo, hi, f, title, 22 + max(text_width(show(a, digits), 7.5) for a in values)))
+    left, right = max(x[-1] for x in frames), WIDE - 8
+    px = Scale(min(at.values()) - 1, max(at.values()) + 1, left, right)
+    for n, (y, lo, hi, f, title, _) in enumerate(frames):
+        bottom = top + high
+        py, wide = Scale(lo, hi, bottom, top), min(4., max(.5, .62 * (right - left) / (px.hi - px.lo)))
+        out += [line(px(at[k]), py(0), px(at[k]), py(y.values[k]), SERIES[0], round(wide, 2)) for k in y.rows]
+        out += [line(left, py(0), right, py(0), INK, .5)] * (lo < 0)
+        boxes = []
+        for k in sorted(y.rows, key=lambda k: -abs(y.values[k]))[:5]:
+            name = cut_text(t.x.cells[k], 7.5, 90)
+            half, up = text_width(name, 7.5) / 2, y.values[k] >= 0
+            a, b = min(max(px(at[k]), left + half + 2), right - half), py(y.values[k]) + (-3 if up else 8.5)
+            box = a - half - 2, b - 7, a + half + 2, b + 2
+            if not any(box[0] < q[2] and q[0] < box[2] and box[1] < q[3] and q[1] < box[3] for q in boxes):
+                boxes.append(box)
+                out.append(words(a, b, name, 7.5))
+        out += y_axis(left, top, bottom, lo * f, hi * f, cut_text(title, 8, high + 6), lambda v: py(v / f), unit=y.unit)
+        if n == len(frames) - 1:
+            out += x_axis(bottom, left, right, px.lo, px.hi, cut_text(t.x.name + ('' if numbered else ' (in the order of the table)'), 8, right - left), px)
+        top = bottom + 10
+    return Figure('sticks', svg(WIDE, top + 15, out), True)
+
+
+def caption_of(t):
+    """What a figure from a table shows, and what the reader cannot know."""
+    out, errors = [t.name + '.'], any(y.errors for y in t.ys)
+    if t.kind == 'points' and all(comparable(y.x, y) for y in t.ys):
+        out.append('The line marks equal values.')
+    if errors and len(t.ys) <= LEGEND:
+        out.append('The band shows the error.' if t.kind == 'line' else 'Bars show the error.')
+    if t.kind in ('line', 'points') and any(len(g) > LEGEND for g in panels_of([y for y in t.ys if y.rows])):
+        out.append('All %d columns are drawn alike.' % len(t.ys))
+    return ' '.join(out)
+
+
+def draw_table(t, marks):
+    if t.kind == 'none' or not any(y.rows for y in t.ys):
+        return None
+    return (draw_curves if t.kind != 'bars' else draw_values if max(len(y.rows) for y in t.ys) <= 25 else draw_sticks)(t, marks)
 
 
 def figures(st, marks=None):
@@ -3937,6 +4838,206 @@ def results(d, g, many):
             ', averaged over the conformer populations' if len(g.states) > 1 else ''))
 
 
+def spread(y):
+    """(mean, standard deviation, lowest, highest) of a column, as numbers with their source."""
+    some = [y.values[k] for k in y.rows]
+    ends, where, mean = (y.num(y.rows[0]), y.num(y.rows[-1])), '%d values in lines %d to %d' % (len(some), y.table.at[y.rows[0]], y.table.at[y.rows[-1]]), math.fsum(some) / len(some)
+    sd = math.sqrt(math.fsum((v - mean) ** 2 for v in some) / max(1, len(some) - 1))
+    low, high = (y.num(f(y.rows, key=lambda k: y.values[k])) for f in (min, max))
+    return Num(mean, None, 'mean of ' + where, ends), Num(sd, None, 'standard deviation of ' + where, ends), low, high
+
+
+def with_unit(y, text):
+    return text + ('' if y.unit in ('', '°', '%') else ' ') + y.unit
+
+
+def at_x(y, k):
+    """The place of a value on its axis: '2.25 Å', or 'CV = 2.25' without a unit."""
+    return with_unit(y.x, y.x.text(k)) if y.x.unit else '%s = %s' % (y.x.name, y.x.text(k))
+
+
+def curve_words(y, turns, mark):
+    """What a curve says: the height of its maximum, the depth of its minimum, or how far it rises."""
+    say, at = lambda k: mark(y.num(k), with_unit(y, y.text(k))), lambda k: at_x(y, k)
+
+    def between(a, b):
+        """The height of row b above row a."""
+        v = Num(y.values[b] - y.values[a], None, 'difference between %s and %s' % (at(b), at(a)), (y.num(b), y.num(a)), y.unit)
+        return mark(v, with_unit(y, y.show(abs(v))))
+
+    tops, lows = [t for t in turns if t.word == 'Maximum'], [t for t in turns if t.word == 'Minimum']
+    if not turns:
+        same = len({y.text(k) for k in y.rows}) == 1
+        return '%s is %s throughout.' % (y.name, say(y.rows[0])) if same else ''
+    if len(turns) == 2 and not lows + tops or len(turns) == 2 and len(lows) == 1 and not tops:
+        a, b = turns
+        return '%s %s from %s at %s to %s at %s.' % (y.name, 'rises' if b.sign > a.sign else 'falls', say(a.row), at(a.row), say(b.row), at(b.row))
+    if full_turn(y):
+        a, b = min(lows, key=lambda t: y.values[t.row]), max(tops, key=lambda t: y.values[t.row])
+        return 'The %smaximum%s at %s%s lies %s above the %sminimum%s at %s.' % (
+            'highest ' * (len(tops) > 1), ',' * (len(tops) > 1), at(b.row), ',' * (len(tops) > 1), between(a.row, b.row), 'lowest ' * (len(lows) > 1), ',' * (len(lows) > 1), at(a.row))
+    name = lambda t: 'the %s at %s' % (t.word.lower(), at(t.row))
+    if len(turns) == 3:                                         # one maximum between two minima, or a well between two ends
+        a, t, b = turns
+        way = 'above' if t.sign > 0 else 'below'
+        return 'The %s at %s lies %s %s %s and %s %s %s.' % (t.word.lower(), at(t.row), between(a.row, t.row), way, name(a), between(b.row, t.row), way, 'that at ' + at(b.row) if a.word == b.word else name(b))
+    height = lambda x: y.values[x[1].row] - y.values[x[0].row]
+    a, b = max(((a, b) for n, a in enumerate(turns) for b in turns[n + 1:]), key=height)
+    c, e = max(((a, b) for n, b in enumerate(turns) for a in turns[n + 1:]), key=height)
+    return 'The largest rise along %s is %s, from %s to %s, and in the opposite direction %s, from %s to %s.' % (
+        y.x.name, between(a.row, b.row), name(a), name(b), between(c.row, e.row), name(c), name(e))
+
+
+def value_words(y, mark, curve=False):
+    """The highest and the lowest value of a column, with the names they belong to or their places on the axis of a curve."""
+    where, say = lambda k: 'at ' + at_x(y, k) if curve else 'for ' + y.x.cells[k], lambda k: mark(y.num(k), with_unit(y, y.text(k)))
+    low, high = (f(y.rows, key=lambda k: y.values[k]) for f in (min, max))
+    if len(y.rows) == 1:
+        return '%s is %s %s.' % (y.name, say(low), where(low)) if curve else '%s of %s is %s.' % (y.name, y.x.cells[low], say(low))
+    if y.text(low) == y.text(high):
+        return '%s is %s in all rows.' % (y.name, say(low))
+    pair = [('lowest', low), ('highest', high)]
+    (a, i), (b, j) = pair if abs(y.values[low]) > abs(y.values[high]) else pair[::-1]
+    return 'The %s %s is %s, %s, and the %s %s, %s.' % (a, y.name, say(i), where(i), b, say(j), where(j))
+
+
+TOLD = (r'(?i).*\b(exp|exptl|expt|meas|obs|ref)[a-z]*\b.*|.*실험.*', r'(?i).*\b(calc|pred|theor|comp|dft|model|fit|fep|sim)[a-z]*\b.*|.*계산.*')          # measured, calculated
+
+
+def comparable(x, y):
+    """Whether two columns are the same quantity from two sources, so that their differences mean something."""
+    if x.unit != y.unit or not y.rows:
+        return False
+    pairs = [(x.values[k], y.values[k]) for k in y.rows]
+    lo, hi = zip(*[(min(v), max(v)) for v in zip(*pairs)])
+    return min(hi) - max(lo) > .3 * (max(hi) - min(lo)) and bool(x.unit or all(any(re.fullmatch(w, c.name) for w in TOLD) for c in (x, y)))
+
+
+def agreement(y):
+    """(correlation coefficient or None, mean absolute difference or None, row of the largest)"""
+    a, b = [y.x.values[k] for k in y.rows], [y.values[k] for k in y.rows]
+    ends, n = (y.num(y.rows[0]), y.num(y.rows[-1])), len(a)
+    ma, mb = math.fsum(a) / n, math.fsum(b) / n
+    sa, sb = (math.fsum((v - m) ** 2 for v in c) for c, m in ((a, ma), (b, mb)))
+    r = Num(math.fsum((v - ma) * (w - mb) for v, w in zip(a, b)) / math.sqrt(sa * sb), None, 'correlation coefficient of %d values' % n, ends) if n > 2 and sa * sb > 0 else None
+    if not comparable(y.x, y):
+        return r, None, 0
+    off = {k: abs(y.values[k] - y.x.values[k]) for k in y.rows}
+    return r, Num(math.fsum(off.values()) / n, None, 'mean of %d absolute differences' % n, ends, y.unit), max(off, key=off.get)
+
+
+def findings(t, mark):
+    """The sentences that a figure from a table deserves."""
+    out, few = [], t.ys[:3]
+    if t.kind == 'line':
+        for y, turns in zip(t.ys, t.turns):
+            text = curve_words(y, turns, mark)
+            if text:
+                out.append(text if len(t.ys) == 1 or text.startswith(y.name) else 'For %s, %s' % (y.name, text[:1].lower() + text[1:]))
+        if t.timed and len(t.ys) < 5:
+            some = ['%s ± %s for %s' % (mark(m, y.show(m)), with_unit(y, mark(sd, y.show(sd))), y.name) for y in t.ys if y.rows for m, sd, *_ in [spread(y)]]
+            out.append('Mean and standard deviation are %s.' % (join(some) if len(t.ys) > 1 else some[0].rpartition(' for ')[0]))
+        elif not t.turns and not t.timed:
+            out += [value_words(y, mark, True) for y in few if y.rows]
+    elif t.kind == 'points' and len(t.ys) == 1:
+        y = t.ys[0]
+        r, mean, k = agreement(y)
+        if r is not None:
+            out.append('The correlation coefficient is %s.' % mark(r, show(r, 2)))
+        if mean is not None:
+            most, label = Num(abs(y.values[k] - y.x.values[k]), None, 'difference between %s and %s' % (y.name, y.x.name), (y.num(k), y.x.num(k))), next((c.cells[k] for c in y.table.columns if not c.values), '')
+            out.append('The mean absolute difference between %s and %s is %s, and the largest is %s, %s.' % (
+                y.name, y.x.name, mark(mean, with_unit(y, y.show(mean))), mark(most, with_unit(y, y.show(most))), 'for ' + label if label else 'at %s = %s' % (y.x.name, with_unit(y.x, y.x.show(y.x.values[k])))))
+    elif t.kind in ('bars', 'none'):
+        out += [value_words(y, mark) for y in few if y.rows]
+    return ' '.join(out)
+
+
+def one_unit(ys):
+    return ys[0].unit if len({y.unit for y in ys}) == 1 else ''
+
+
+def summary(t, mark):
+    """(caption, head, rows, note) of the table that sums the curves up, or None."""
+    unit = one_unit(t.ys)
+    name = lambda y: y.name if unit or not y.unit else y.title
+    if t.turns:
+        many = len(t.ys) > 1
+        rows = []
+        for y, turns in zip(t.ys, t.turns):
+            for n, x in enumerate(turns):
+                e = y.errors[x.row] if y.errors else None
+                rows.append(['' if n else name(y)] * many + [x.word, mark(y.x.num(x.row), y.x.text(x.row)), mark(y.num(x.row), y.text(x.row)) + (' ± ' + y.show(e) if e is not None else '')])
+        if not rows:
+            return None
+        noisy = [y for y in t.ys if sum((a - b) * (b - c) < 0 for a, b, c in zip(*[[y.values[k] for k in y.rows][i:] for i in range(3)])) > sum(x.word in ('Maximum', 'Minimum') for x in turning_points(y))]
+        note = 'Rises and falls of less than %s are not listed.' % with_unit(noisy[0], noisy[0].show(least_turn(noisy[0]))) if noisy else ''
+        return 'Maxima and minima of %s.' % listed([y.name for y in t.ys]), [''] * many + ['', t.x.title, unit or 'Value' if many else t.ys[0].title], rows, note
+    if t.kind == 'line' and t.timed:
+        rows = [[name(y)] + [mark(v, y.show(v)) for v in spread(y)] for y in t.ys if y.rows]
+        return 'Mean, standard deviation and range of %s.' % listed([y.name for y in t.ys]), [unit, 'Mean', 'Standard deviation', 'Lowest', 'Highest'], rows, ''
+    if t.kind == 'line':
+        ends = [(y, [f(y.rows, key=lambda k: y.values[k]) for f in (min, max)]) for y in t.ys if y.rows]
+        rows = [[name(y)] + [x for k in pair for x in (mark(y.num(k), y.text(k)), mark(y.x.num(k), y.x.text(k)))] for y, pair in ends]
+        return 'Lowest and highest values of %s.' % listed([y.name for y in t.ys]), [unit, 'Lowest', 'at ' + t.x.title, 'Highest', 'at ' + t.x.title], rows, ''
+    if t.kind == 'points' and len(t.ys) > 1:
+        rows = []
+        for y in t.ys:
+            r, mean, _ = agreement(y) if y.rows else (None, None, 0)
+            rows.append([name(y), mark(r, show(r, 2)) if r is not None else '', mark(mean, y.show(mean)) if mean is not None else ''])
+        some = any(r[2] for r in rows)
+        return 'Agreement with %s.' % t.x.name, [unit, 'Correlation coefficient'] + ['Mean absolute difference'] * some, [r[:2 + some] for r in rows], ''
+    return None
+
+
+def value_table(t, mark, lines=False):
+    """(head, rows) with the values themselves, next to the words that stand in the same rows."""
+    sheet = t.sheets[0]
+    rows = [k for k in range(len(sheet.at)) if any(k in y.rows for y in t.ys)] if len(t.ys) > 1 else t.ys[0].rows
+    words_ = [c for c in sheet.columns if not c.values and c.at != t.x.at]
+    first = [c for c in words_ if c.at < t.x.at and t.x.values]
+    rest = [c for c in words_ if c not in first]
+
+    def cell(y, k):
+        e = y.errors[k] if y.errors else None
+        return '' if y.values[k] is None else mark(y.num(k), y.text(k)) + (' ± ' + y.show(e) if e is not None else '')
+
+    head = [c.name for c in first] + [t.x.title] + [y.title for y in t.ys] + [c.name for c in rest] + ['Line'] * lines
+    x = lambda k: mark(t.x.num(k), t.x.text(k)) if t.x.values and t.x.values[k] is not None and t.kind in ('line', 'points') else t.x.cells[k]
+    return head, [[c.cells[k] for c in first] + [x(k)] + [cell(y, k) for y in t.ys] + [c.cells[k] for c in rest] + [str(sheet.at[k])] * lines for k in rows]
+
+
+def plot_results(d, t, many):
+    """Words, figure and tables for columns of numbers."""
+    mark, f = d.marks.mark, draw_table(t, d.marks)
+    fig, tab = 1 + sum(not x[1] for x in d.figures), 1 + sum(b[0] == 'tab' and not b[1].startswith('S') for b in d.blocks)
+    tail = 1 + sum(b[0] == 'tab' and b[1].startswith('S') for b in d.blocks) + sum(len(x.later) for x in d.p.tables if hasattr(x, 'later'))
+    if many:
+        d.add('h2', t.name)
+    names, n, short = listed([y.name for y in t.ys]), max(len(y.rows) for y in t.ys), summary(t, mark)
+    small_, t.later, t.shown = n <= LONG, [], []
+    if t.kind in ('line', 'points'):
+        x = [y.x.values[k] for y in t.ys for k in y.rows]
+        text = 'Figure %d shows %s against %s for %s values%s.' % (fig, names, t.x.name, number(n), ' from %s to %s' % (t.x.show(min(x)), with_unit(t.x, t.x.show(max(x)))) if t.kind == 'line' else '')
+    elif f:
+        text = 'Figure %d%s %s by %s%s.' % (fig, ' and Table %d show' % tab if small_ else ' shows', names, t.x.name, '' if small_ else ', and Table S%d lists the values' % tail)
+    else:
+        text = 'Table %s lists %s by %s.' % (tab if small_ else 'S%d' % tail, names, t.x.name)
+    d.add('p', ' '.join(x for x in (text, findings(t, mark)) if x))
+    if f:
+        d.figure(f, caption_of(t))
+        t.shown.append('Figure %d' % fig)
+    if short:
+        d.table(*short)
+        t.shown.append('Table %d' % tab)
+        tab += 1
+    if small_ and t.kind != 'line':
+        d.table('%s.' % t.name, *value_table(t, mark))
+        t.shown.append('Table %d' % tab)
+    elif t.kind != 'line' or small_ and len(t.sheets) == 1:
+        t.later.append('%s, the values of Figure %d.' % (t.name, fig) if f else t.name + '.')
+
+
 def leaves(x):
     """The numbers read from files that a value is made of."""
     if x.src:
@@ -3978,6 +5079,14 @@ def supporting(d):
     short = sum(len(s.atoms) + 2 for _, s in shown) <= 600
     if shown and not short:
         d.add('p', 'The coordinates of all %s are in structures.xyz.' % count(len(shown), 'structure'))
+    for t in p.tables:
+        for caption in t.later:
+            head, rows = value_table(t, d.marks.mark, True)
+            d.table(caption, head, rows[:500], 'The first 500 of %d rows.' % len(rows) if len(rows) > 500 else '', prefix='S')
+            t.shown.append('Table ' + d.blocks[-1][1])
+    if p.tables:
+        d.table('Files with the values of figures and tables.', ['Shown in', 'File', 'Lines', 'Columns'], [
+            [', '.join(t.shown), place_of(Src(x.path, 0, ''), p), spans(x.at[k] for y in t.ys if y.table is x for k in y.rows), ', '.join(used_columns(t, x))] for t in p.tables for x in t.sheets], prefix='S')
     for g in p.sets:
         if g.type in ALIKE and len(g.states) > LONG:
             conformer_table(d, g, g.states, prefix='S')
@@ -4003,7 +5112,7 @@ def supporting(d):
         d.table('Energies%s in hartree at %s, with the file and line of each value.' % (' of ' + g.name if len(p.sets) > 1 else '', g.level),
                 ['State'] + [a for a in head if a] + ([name] if len(head) != 1 else []) + (['Lowest mode (cm^{−1})'] if any(x.freqs for x in basic) else []) + (['⟨*S*^{2}⟩'] if spin else []),
                 rows, wide=True, prefix='S')
-    checks = [('%s: ' % g.name if len(p.sets) > 1 else '') + c for g in p.sets for c in g.checks]
+    checks = to_check(p)
     if checks:
         d.add('h2', 'Points to check')
         d.add('li', checks)
@@ -4018,6 +5127,17 @@ def supporting(d):
         d.blocks.pop()
 
 
+def to_check(p):
+    parts = p.sets + p.tables
+    return [('%s: ' % x.name if len(parts) > 1 else '') + c for x in parts for c in x.checks]
+
+
+def used_columns(t, sheet):
+    """The headings of the columns that a figure takes from a table, as they stand in the file."""
+    used = [c for y in t.ys if y.table is sheet for c in (y.x.values, y.values, y.errors) if c]
+    return [c.head or c.name for c in sheet.columns if any(c.values is x for x in used) or c.values is None and c.head == t.x.head]
+
+
 def place_of(src, p):
     """File name as shown to the reader: relative to the folder."""
     root = getattr(p, 'root', '')
@@ -4026,6 +5146,8 @@ def place_of(src, p):
 
 
 def auto_title(p):
+    if not p.sets:
+        return p.tables[0].name if len(p.tables) == 1 else listed([t.name for t in p.tables], 3)
     g = p.sets[0]
     if len(p.sets) > 1:
         return 'Calculated energies: %s' % join([x.name for x in p.sets][:4])
@@ -4065,6 +5187,11 @@ def auto_abstract(d):
         else:
             text = '%s calculated%s.' % (total(len(g.states), 'structure'), at)
         out.append(lead + text)
+    for t in d.p.tables[:4 - len(sets)]:
+        text = findings(t, d.marks.mark)
+        n = max(len(y.rows) for y in t.ys)
+        out.append(('%s: ' % t.name if len(d.p.tables) + len(sets) > 1 else '') + (text or '%s %s given for %s %s of %s.' % (
+            listed([y.name for y in t.ys]), 'is' if len(t.ys) == 1 else 'are', number(n), 'values' if t.x.values else 'entries', t.x.name)))
     return ' '.join(out)
 
 
@@ -4087,17 +5214,18 @@ def compose(p):
         if spec.get(k):
             d.add(k, spec[k])
     d.add('abstract', spec.get('abstract') or auto_abstract(d))
-    for k in ('introduction',):
-        if spec.get(k):
-            d.add('h1', 'Introduction')
-            for x in paragraphs(spec[k]):
-                d.add('p', x)
+    if spec.get('introduction'):
+        d.add('h1', 'Introduction')
+        for x in paragraphs(spec['introduction']):
+            d.add('p', x)
     if any(g.recipe for g in p.sets):
         d.add('h1', 'Computational methods')
         methods(d)
     d.add('h1', 'Results and discussion' if spec.get('discussion') else 'Results')
     for g in p.sets:
-        results(d, g, len(p.sets) > 1)
+        results(d, g, len(p.sets) + len(p.tables) > 1)
+    for t in p.tables:
+        plot_results(d, t, len(p.sets) + len(p.tables) > 1)
     for k, name in (('discussion', ''), ('conclusion', 'Conclusion'), ('acknowledgments', 'Acknowledgments')):
         if spec.get(k):
             if name:
@@ -4438,6 +5566,7 @@ def json_edited(data):
 
 
 LOW, HIGH = dict(zip('0123456789', '₀₁₂₃₄₅₆₇₈₉')), dict(zip('0123456789+−', '⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻'))
+DOWN = {ord(v): k.replace('−', '-') for k, v in HIGH.items()}
 
 
 def small(s):
@@ -4471,9 +5600,9 @@ def as_input(p, place, sums='', whole=False):
     body['sets'] = []
     for g in p.sets:
         x = dict(g.remarks, name=g.name, type=g.type, energy=g.energy, unit=g.unit)
-        units = {v.unit for s in g.states for y in s.parts + [s] for v in y.numbers.values()}
-        if units:
-            x['numbers_in'] = min(units, key=lambda u: (u == 'hartree', u))
+        units = {v.unit for s in g.states for y in s.parts + [s] for k, v in y.numbers.items() if k not in y.rows}
+        if units or g.numbers_in:
+            x['numbers_in'] = min(units, key=lambda u: (u == 'hartree', u)) if units else g.numbers_in
         if g.T is not None and (g.energy in ('G', 'H') or g.type == 'conformers' or len(g.temperatures) > 1):
             x['temperature'] = g.T
         if g.asked:
@@ -4494,9 +5623,9 @@ def as_input(p, place, sums='', whole=False):
             y = dict(s.remarks, label=s.label)
             if s.parts:
                 y['sum'] = [z.label for z in s.parts]
-            elif s.jobs:
-                y['files'] = [relative_path(f, p.root) for f in (dict.fromkeys(j.place for j in s.jobs) if g.settled and not whole else s.files)]
-            y.update({k: float(v) if v.unit == x['numbers_in'] else '%s %s' % (plain_number(v), v.unit) for k, v in s.numbers.items()})
+            elif s.jobs or s.rows:
+                y['files'] = [relative_path(f, p.root) for f in list(dict.fromkeys(s.rows.values())) + list(dict.fromkeys(j.place for j in s.jobs) if g.settled and not whole else s.files)]
+            y.update({k: float(v) if v.unit == x['numbers_in'] else '%s %s' % (plain_number(v), v.unit) for k, v in s.numbers.items() if k not in s.rows})
             if s.weight != 1:
                 y['degeneracy'] = s.weight
             if s.is_ts is not None:
@@ -5524,7 +6653,7 @@ def report(p):
         for s in g.states:
             out.append('  %s%s %s%s' % (s.label, ' ' * (max(size.values()) - size[s.label]), '%9.*f' % (2 if g.unit != 'meV' else 0, s.dE) if s.dE is not None else '%16.6f hartree' % s.value,
                                         '%8s %%' % percent(s.share) if s.share is not None else ''))
-    checks = [('%s: ' % g.name if len(p.sets) > 1 else '') + c for g in p.sets for c in g.checks]
+    checks = to_check(p)
     if checks:
         out += ['', 'To check'] + ['  - ' + c for c in checks]
     if p.left:
