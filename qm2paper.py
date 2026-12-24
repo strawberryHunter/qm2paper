@@ -1776,13 +1776,17 @@ def name_of(text):
     return text.replace('_', ' ') if re.match(r'[^\W\d_]{3,}_', text) else text
 
 
+def sound(x):
+    """A number, unless it is none: 1e308 stands for infinity, and 1e-320 for nothing."""
+    return (x if abs(x) > 1e-100 else 0.) if abs(x) < 1e100 else None
+
+
 def numeral(s, comma=False):
     """The number that a cell holds, or None. comma: 1,5 is one and a half."""
     s = s.strip()
     if s[-1:].isdecimal() and '_' not in s and not comma:
         try:
-            x = float(s)
-            return x if math.isfinite(x) else None
+            return sound(float(s))
         except ValueError:
             pass
     s = re.sub('[−–]', '-', s)
@@ -1791,8 +1795,7 @@ def numeral(s, comma=False):
         s = m[1] + 'e' + (m[2] or m[3].translate(DOWN))
     s = re.sub(r'(?<=\d)[%s](?=\d{3}(?!\d))' % ('.' if comma else ','), '', s)                    # 12,345.6
     s = s.replace(',', '.') if comma else s
-    x = real(s) if re.fullmatch(r'[-+]?(\d+\.?\d*|\.\d+)([eEdD][-+]?\d+)?', s) else math.inf
-    return x if math.isfinite(x) else None
+    return sound(real(s)) if re.fullmatch(r'[-+]?(\d+\.?\d*|\.\d+)([eEdD][-+]?\d+)?', s) else None
 
 
 def in_cell(s, comma=False):
@@ -1813,6 +1816,22 @@ def in_cell(s, comma=False):
     if m and numeral(m[1], comma) is not None:
         return numeral(m[1], comma), int(m[2]) * 10. ** -len(re.split('[.,]', m[1] + '.')[1]), unit
     return numeral(s, comma), None, unit
+
+
+def in_column(cells, comma, strict):
+    """(values, errors, unit) of the cells of a column. The values are None if it holds words; if strict, one is enough for that."""
+    try:                                                        # nothing but numbers: the usual case, and quick
+        values = [float(x) for x in cells] if not comma and '_' not in ''.join(cells) else ()
+    except ValueError:
+        values = ()
+    if values and all(1e-100 < abs(x) < 1e100 or not x for x in values):
+        return values, None, ''
+    got = [in_cell(x, comma) for x in cells]
+    count_, words_ = sum(x is not None for x, *_ in got), sum(x is None and y.lower() not in NOTHING for (x, *_), y in zip(got, cells))
+    if not count_ or words_ > (0 if strict else count_):
+        return None, None, ''
+    units = {unit for x, _, unit in got if x is not None}
+    return [x for x, *_ in got], [e for _, e, _ in got] if any(e is not None for _, e, _ in got) else None, units.pop() if len(units) == 1 else ''
 
 
 def cut(lines, d):
@@ -1859,14 +1878,14 @@ def read_table(path):
 
     d = asked.group(1) if asked else next((x for x in '\t;,| ' if width(x)), '')
     rows = cut(kept, d) if d else []
-    if not rows:
-        raise InputError('%s holds no table: there are no columns with numbers.' % called)
     comma = not any(re.fullmatch(r'[-+−]?\d*\.\d+', x) for *_, c in rows for x in c) and any(
         re.fullmatch(r'[-+−]?\d*,\d+([eE][-+]?\d+)?', x) and (d != ',' or not re.fullmatch(r'[-+−]?\d{1,3}(,\d{3})+', x)) for *_, c in rows for x in c)
     full = lambda c: any(x is not None and (e is not None or not unit) for x, e, unit in (in_cell(y, comma) for y in c))
     if not any(full(c) for *_, c in rows):                      # numbers with a unit may also be the names of columns: 298 K, 310 K
         full = lambda c: any(in_cell(x, comma)[0] is not None for x in c)
     k = next((i for i, (*_, c) in enumerate(rows) if full(c)), None)
+    if k is None:
+        raise InputError('%s holds no table: there are no columns with numbers.' % called)
     lame = lambda x: x and x.lower() in NOTHING or re.fullmatch(r'\W*\d[\d.,eE+-]*\W*', x)          # <0.1 or n/a, in a row without other numbers
     heads = [i for i in range(k) if any(rows[i][2][1:]) and not any(map(lame, rows[i][2][1:]))]
     head, second, start = [], [], k
@@ -1877,7 +1896,7 @@ def read_table(path):
             head, second = rows[heads[-2]][2], bare
     for i in range(k + 1, len(rows)):                           # words in all columns, after a gap or for the second time
         n, _, c = rows[i]
-        if sum(map(bool, c)) > 1 and not full(c) and (c == head or n - rows[i - 1][0] > 1):
+        if (c == head or n - rows[i - 1][0] > 1) and sum(map(bool, c)) > 1 and not full(c):
             rows, rest = rows[:i], n
             break
     data = rows[start:]
@@ -1894,21 +1913,16 @@ def read_table(path):
     cells = [[c[i] if i < len(c) else '' for *_, c in data] for i in range(wide)]
     columns = []
     for i, column in enumerate(cells):
-        called_ = head[i] if i < len(head) else ''
-        got = [in_cell(x, comma) for x in column]
-        real_, numbers_ = sum(x.lower() not in NOTHING for x in column), sum(g[0] is not None for g in got)
-        if not real_:
+        if all(x.lower() in NOTHING for x in column):
             continue
+        called_ = head[i] if i < len(head) else ''
         name, unit = name_and_unit(called_)
         if i < len(second) and second[i] and not unit:
             unit = tidy_unit(second[i])
-        numeric = numbers_ and numbers_ >= (real_ if i == 0 else .5 * real_)
-        if numeric and not unit and len({g[2] for g in got if g[0] is not None}) == 1:
-            unit = next(g[2] for g in got if g[0] is not None)
-        errors = [g[1] for g in got] if numeric and any(g[1] is not None for g in got) else None
-        typed = [re.match(r'[^\d%s]*[\d%s]*[%s](\d*)(?:[eEdD]([-+]?\d+))?' % ((',', '.', ',') if comma else ('.', ',', '.')), x) for x in column[:1000]] if numeric else []
-        columns.append(Column(called_, name or 'Column %d' % (i + 1), unit, column, [g[0] for g in got] if numeric else None, errors, max([len(m[1]) - int(m[2] or 0) for m in typed if m] or [0]), i + 1))
-        columns[-1].bad = [k for k, x in enumerate(column) if numeric and got[k][0] is None and x.lower() not in NOTHING]
+        values, errors, shared = in_column(column, comma, i == 0)
+        typed = [re.match(r'[^\d%s]*[\d%s]*[%s](\d*)(?:[eEdD]([-+]?\d+))?' % ((',', '.', ',') if comma else ('.', ',', '.')), x) for x in column[:1000]] if values else []
+        columns.append(Column(called_, name or 'Column %d' % (i + 1), unit or shared, column, values, errors, max([len(m[1]) - int(m[2] or 0) for m in typed if m] or [0]), i + 1))
+        columns[-1].bad = [k for k, x in enumerate(column) if values and values[k] is None and x.lower() not in NOTHING]
     x = columns[0]
     if len(columns) > 2 and x.values and x.head.lower() in ('', 'unnamed: 0') and x.values in ([float(n) for n in range(a, len(data) + a)] for a in (0, 1)):
         columns = columns[1:]                                   # the numbers of the rows, as pandas writes them
@@ -1941,12 +1955,15 @@ def states_of(t, asked=''):
         k = energy_key(c.name) if c.values else ''
         if k and (c.unit in UNITS or c.unit in ('hartree', '')):
             energies.setdefault(k, c)
+    if not energies:
+        return None
     energies = {k: c for k, c in energies.items() if k[0] != 'd' or k[1:] not in energies}
     alike = next((x for x in ALIKE if re.fullmatch('(?i)%s?' % x, first.name)), '')
-    places = [find_place(x) for x in first.cells if x]
+    by_name = re.fullmatch(STATE_NAMES, first.name)
+    places = [find_place(x) for x in first.cells if x and by_name]
     kinds = {x.kind for x in places}
-    path = re.fullmatch(STATE_NAMES, first.name) and ('ts' in kinds or kinds >= {'start', 'end'}) and all((x.number or 0) < 30 for x in places)         # R220 and P45 are residues
-    return ([x or 'line %d' % n for x, n in zip(first.cells, t.at)], energies, asked or alike) if energies and (asked or alike or path) else None
+    path = by_name and len(places) <= 200 and ('ts' in kinds or kinds >= {'start', 'end'}) and all((x.number or 0) < 30 for x in places)          # R220 and P45 are residues
+    return ([x or 'line %d' % n for x, n in zip(first.cells, t.at)], energies, asked or alike) if asked or alike or path else None
 
 
 def set_of(t, names, energies, kind):
@@ -2004,6 +2021,11 @@ class Plot:
         self.checks = [c for t in self.sheets for c in t.notes]
         for y in ys:
             y.rows = [k for k, v in enumerate(y.values) if v is not None and (kind not in ('line', 'points') or y.x.values[k] is not None)]
+        alone, self.ys = [y for y in ys if not y.rows], [y for y in ys if y.rows]
+        if not self.ys:
+            raise InputError('%s has no numbers to draw against %s.' % (os.path.basename(ys[0].table.path), x.name))
+        ys = self.ys
+        self.checks += ['%s: no row has a number in both "%s" and "%s", so the column "%s" was left out.' % (os.path.basename(y.table.path), y.x.title, y.title, y.title) for y in alone]
         spoilt = [(c, k) for c in ys + [y.x for y in ys if y.x.values][:1] for k in c.bad]
         self.checks += ['%s, line %d: "%s" in the column "%s" is no number, so it was left out.' % (os.path.basename(c.table.path), c.table.at[k], c.cells[k][:40], c.head) for c, k in spoilt[:3]]
         self.checks += ['%d more cells of %s hold no number.' % (len(spoilt) - 3, os.path.basename(ys[0].table.path))] * (len(spoilt) > 3)
@@ -2100,8 +2122,8 @@ def plot_of(t, d):
     for y, (_, e) in zip(ys, d.get('error', ())):
         if e:
             errors[id(y.values)] = column('', e).values
-            if errors[id(y.values)] is None:
-                raise InputError('%s: the column "%s" holds no numbers.' % (called, e))
+            if errors[id(y.values)] is None or any(v is not None and v < 0 for v in errors[id(y.values)]):
+                raise InputError('%s: the column "%s" holds %s.' % (called, e, 'no numbers' if errors[id(y.values)] is None else 'negative numbers, so it cannot be an error'))
             ys = [c for c in ys if c.values is not errors[id(y.values)]]
     if any(y.values is None for y in ys):
         raise InputError('%s: the column "%s" holds no numbers.' % (called, next(y.head for y in ys if y.values is None)))
@@ -2680,6 +2702,7 @@ ALONE = {'s': 'start', 'is': 'start', 'e+s': 'start', 'es': 'start', 'ep': 'end'
 Place = namedtuple('Place', 'kind number letter word rest')
 
 
+@functools.lru_cache(10000)
 def find_place(label):
     """'endo-TS1a' -> ('ts', 1, 'a', 'TS1a', 'endo'): what a name says about the place on the path, and the rest of the name."""
     text = re.sub(r'(?<=[a-z]{2})(?=[A-Z])', ' ', re.sub(r'[\[\]()‡*]', ' ', label))          # ReactantComplex
@@ -3324,7 +3347,7 @@ def cm(values):
 
 def listed(words, most=6):
     words = list(words)
-    if len(words) > most:
+    if len(words) > most + 1:
         return ', '.join(words[:most]) + ' and %d more' % (len(words) - most)
     return words[0] if len(words) == 1 else ', '.join(words[:-1]) + ' and ' + words[-1]
 
@@ -3551,7 +3574,7 @@ def guess_units(g, spec, free):
 
 def take_rows(g, spec, p, sheets):
     """A set of the input with the numbers of the rows that its states name: 'energies.csv#3' is line 3, 'energies.csv' the row with the name of the state."""
-    states, free, unsure = [], {}, []
+    states, free, unsure, known, bare_ = [], {}, [], {}, lambda name: re.sub(r'[\W_]', '', name.lower())
     for x in g.get('states', ()):
         rest, x = [], x if isinstance(x, str) else dict(x)
         for name in x.get('files', ()) if isinstance(x, dict) else ():
@@ -3560,17 +3583,19 @@ def take_rows(g, spec, p, sheets):
             if not t:
                 rest.append(name)
                 continue
-            names, energies, _ = states_of(t, 'any') or ((), {}, '')
-            line = int(full.rpartition('#')[2]) if full not in sheets else 0
-            hits = [k for k, n in enumerate(t.at) if n == line or not line and names and re.sub(r'[\W_]', '', names[k].lower()) == re.sub(r'[\W_]', '', x['label'].lower())]
+            if t.path not in known:                             # the first row of every line and every name
+                names, energies, _ = states_of(t, 'any') or ((), {}, '')
+                known[t.path] = energies, dict(list(zip(map(bare_, names), range(len(names))))[::-1] + list(zip(t.at, range(len(t.at))))[::-1])
+            (energies, rows), line = known[t.path], int(full.rpartition('#')[2]) if full not in sheets else 0
+            hit = rows.get(line or bare_(x['label']))
             typed = {k.lstrip('d') for k in x if k in ENERGY_KEYS}
-            found = {k: t.num(c, hits[0]) for k, c in energies.items() if hits and c.values[hits[0]] is not None}
+            found = {k: t.num(c, hit) for k, c in energies.items() if hit is not None and c.values[hit] is not None}
             if not found:
-                raise InputError('%s: %s has no %s.' % (x['label'], os.path.basename(t.path), 'numbers in line %d' % line if line or hits else 'row called "%s"' % x['label']))
+                raise InputError('%s: %s has no %s.' % (x['label'], os.path.basename(t.path), 'numbers in line %d' % line if line or hit is not None else 'row called "%s"' % x['label']))
             for k, v in found.items():
                 if k.lstrip('d') not in typed:                  # a number next to it takes its place
                     x[k] = v
-                    p.rows.setdefault(id(x), {})[k] = '%s#%d' % (t.path, t.at[hits[0]])
+                    p.rows.setdefault(id(x), {})[k] = '%s#%d' % (t.path, t.at[hit])
                     if not v.unit:
                         free.setdefault(k, []).append(v)
                         unsure += [t] * (t not in unsure)
@@ -3963,6 +3988,8 @@ def text_width(s, size):
 def cut_text(s, size, most):
     """A name in the room there is."""
     if text_width(s, size) > most:
+        while text_width(s[:len(s) // 2], size) > most:
+            s = s[:len(s) // 2]
         while s and text_width(s + '…', size) > most:
             s = s[:-1]
         s = s.rstrip() + '…'
@@ -4370,6 +4397,11 @@ def shared_words(ys):
     return both if both and not ITEM.fullmatch(both) else 'Energy' if ys[0].unit in UNITS else ''
 
 
+def numbered(ys):
+    """Whether the names of columns differ in a number only: 'window 1' and 'window 2' are the same quantity."""
+    return len({re.sub(r'\d+', '', y.name) for y in ys}) == 1
+
+
 def panels_of(ys):
     """Columns that can share an axis: they have the same unit, and none of them is flat next to another."""
     out = []
@@ -4378,7 +4410,7 @@ def panels_of(ys):
         lo, hi = min(v), max(v)
         for g in out:
             a, b = min(lo, g[1]), max(hi, g[2])
-            alike_ = b - a <= 6 * max(hi - lo, g[2] - g[1]) if y.unit else max(abs(a), abs(b)) <= 5 * max(abs(x) for x in (lo, hi)) and max(abs(a), abs(b)) <= 5 * max(abs(g[1]), abs(g[2]))
+            alike_ = b - a <= 6 * max(hi - lo, g[2] - g[1]) if y.unit or numbered([y, g[0][0]]) else max(abs(a), abs(b)) <= 5 * max(abs(x) for x in (lo, hi)) and max(abs(a), abs(b)) <= 5 * max(abs(g[1]), abs(g[2]))
             if g[0][0].unit == y.unit and alike_:
                 g[0].append(y)
                 g[1:] = a, b
@@ -4467,10 +4499,17 @@ class Scale:
         return self.a + (v - self.lo) / (self.hi - self.lo) * (self.b - self.a)
 
 
+def in_figure(t):
+    """The columns that a figure has room for."""
+    if t.kind in ('line', 'points'):
+        return [y for g in panels_of(t.ys)[:8] for y in g]
+    return t.ys[:5 if max(len(y.rows) for y in t.ys) <= 25 else 4]
+
+
 def draw_curves(t, marks):
     """Curves or points against numbers. A column of another unit or size gets a panel of its own."""
-    ys, points = [y for y in t.ys if y.rows], t.kind == 'points'
-    groups = panels_of(ys)[:8]
+    ys, points = in_figure(t), t.kind == 'points'
+    groups = panels_of(ys)
     one, equal = len(groups) == 1, points and all(comparable(y.x, y) for y in ys)
     W, across, xs = NARROW if one else WIDE, 1 if one else 2, [y.x.values[k] for y in ys for k in y.rows]
     x_range, high, out, top = extent(xs, .06 if points else 0., False), 128 if one else 96, [], 4
@@ -4512,10 +4551,15 @@ def draw_curves(t, marks):
     return Figure('curves', svg(W, top - 2, out), W == WIDE)
 
 
-def draw_values(t, marks, most=5):
+def filled(ys):
+    """The rows in which one of the columns holds a number."""
+    return sorted(set().union(*(y.rows for y in ys)))
+
+
+def draw_values(t, marks):
     """A dot for every name, and a panel for every column."""
-    sheet, ys = t.sheets[0], [y for y in t.ys if y.rows][:most]
-    rows, size = [k for k in range(len(sheet.at)) if any(k in y.rows for y in ys)], 7.5
+    ys = in_figure(t)
+    rows, size = filled(ys), 7.5
     first = max(12, min(130, max(text_width(t.x.cells[k], size) for k in rows))) + 8
     W = NARROW if NARROW - first >= 88 * len(ys) else WIDE
     step, each = 13 if len(rows) <= 12 else 11, (W - first - 16 * (len(ys) - 1)) / len(ys)
@@ -4569,10 +4613,10 @@ def draw_values(t, marks, most=5):
     return Figure('values', svg(W, bottom + 13, out), W == WIDE)
 
 
-def draw_sticks(t, marks, most=4):
+def draw_sticks(t, marks):
     """A stick for every name in the order of the table, with the names of the five largest."""
-    ys, sheet = [y for y in t.ys if y.rows][:most], t.sheets[0]
-    rows = [k for k in range(len(sheet.at)) if any(k in y.rows for y in ys)]
+    ys = in_figure(t)
+    rows = filled(ys)
     inside = [re.findall(r'\d+', t.x.cells[k]) for k in rows]
     counted = [int(x[0]) for x in inside if len(x) == 1 and len(x[0]) < 7]
     numbered = len(counted) == len(rows) and all(a < b for a, b in zip(counted, counted[1:]))          # residues have numbers of their own
@@ -4591,7 +4635,10 @@ def draw_sticks(t, marks, most=4):
     for n, (y, lo, hi, f, title, _) in enumerate(frames):
         bottom = top + high
         py, wide = Scale(lo, hi, bottom, top), min(4., max(.5, .62 * (right - left) / (px.hi - px.lo)))
-        out += [line(px(at[k]), py(0), px(at[k]), py(y.values[k]), SERIES[0], round(wide, 2)) for k in y.rows]
+        sticks = {}                                             # those that fall on each other are one
+        for k in sorted(y.rows, key=lambda k: abs(y.values[k])):
+            sticks[round(4 * px(at[k])), y.values[k] < 0] = k
+        out += [line(px(at[k]), py(0), px(at[k]), py(y.values[k]), SERIES[0], round(wide, 2)) for k in sorted(sticks.values())]
         out += [line(left, py(0), right, py(0), INK, .5)] * (lo < 0)
         boxes = []
         for k in sorted(y.rows, key=lambda k: -abs(y.values[k]))[:5]:
@@ -4616,13 +4663,16 @@ def caption_of(t):
         out.append('The line marks equal values.')
     if errors and len(t.ys) <= LEGEND:
         out.append('The band shows the error.' if t.kind == 'line' else 'Bars show the error.')
-    if t.kind in ('line', 'points') and any(len(g) > LEGEND for g in panels_of([y for y in t.ys if y.rows])):
+    some = len(in_figure(t))
+    if some < len(t.ys):
+        out.append('The figure shows %s%s of %s columns.' % ('' if t.kind in ('line', 'points') else 'the first ', number(some), number(len(t.ys))))
+    elif t.kind in ('line', 'points') and any(len(g) > LEGEND for g in panels_of(t.ys)):
         out.append('All %d columns are drawn alike.' % len(t.ys))
     return ' '.join(out)
 
 
 def draw_table(t, marks):
-    if t.kind == 'none' or not any(y.rows for y in t.ys):
+    if t.kind == 'none':
         return None
     return (draw_curves if t.kind != 'bars' else draw_values if max(len(y.rows) for y in t.ys) <= 25 else draw_sticks)(t, marks)
 
@@ -4901,10 +4951,9 @@ def columns(g):
 
 
 def relative(g, s, a):
-    ref = next(x for x in g.states if x.label == g.reference)
     if a == g.energy:
         return s.dE
-    f = UNITS[g.unit]
+    ref, f = next(x for x in g.states if x.label == g.reference), UNITS[g.unit]
     v, r = getattr(s, a), getattr(ref, a)
     return Num((v - r) * f, None, '(%s) × %.4f' % (minus(s, ref), f) if s is not ref else 'zero of the scale', (v, r) if s is not ref else (v,))
 
@@ -5107,13 +5156,29 @@ def comparable(x, y):
     return min(hi) - max(lo) > .3 * (max(hi) - min(lo)) and bool(x.unit or all(any(re.fullmatch(w, c.name) for w in TOLD) for c in (x, y)))
 
 
+def extremes(t, mark):
+    """The highest and the lowest value of all columns, if these can be compared."""
+    if len({y.unit for y in t.ys}) > 1 or not t.ys[0].unit and not numbered(t.ys):
+        return ''
+    all_ = [(y.values[k], n, k) for n, y in enumerate(t.ys) for k in y.rows]
+
+    def say(place):
+        y, k = t.ys[place[1]], place[2]
+        return '%s (%s, %s)' % (mark(y.num(k), with_unit(y, y.text(k))), y.name, 'at ' + at_x(y, k) if t.kind == 'line' else 'for ' + y.x.cells[k])
+
+    low, high = (f(all_, key=lambda x: x[0]) for f in (min, max))
+    pair = [('lowest', low), ('highest', high)]
+    (a, i), (b, j) = pair if abs(low[0]) > abs(high[0]) else pair[::-1]
+    return 'The %s of all values is %s, and the %s is %s.' % (a, say(i), b, say(j)) if low[0] < high[0] else ''
+
+
 def agreement(y):
     """(correlation coefficient or None, mean absolute difference or None, row of the largest)"""
     a, b = [y.x.values[k] for k in y.rows], [y.values[k] for k in y.rows]
     ends, n = (y.num(y.rows[0]), y.num(y.rows[-1])), len(a)
     ma, mb = math.fsum(a) / n, math.fsum(b) / n
     sa, sb = (math.fsum((v - m) ** 2 for v in c) for c, m in ((a, ma), (b, mb)))
-    r = Num(math.fsum((v - ma) * (w - mb) for v, w in zip(a, b)) / math.sqrt(sa * sb), None, 'correlation coefficient of %d values' % n, ends) if n > 2 and sa * sb > 0 else None
+    r = Num(math.fsum((v - ma) * (w - mb) for v, w in zip(a, b)) / math.sqrt(sa) / math.sqrt(sb), None, 'correlation coefficient of %d values' % n, ends) if n > 2 and sa > 0 and sb > 0 else None
     if not comparable(y.x, y):
         return r, None, 0
     off = {k: abs(y.values[k] - y.x.values[k]) for k in y.rows}
@@ -5122,7 +5187,7 @@ def agreement(y):
 
 def findings(t, mark):
     """The sentences that a figure from a table deserves."""
-    out, few = [], t.ys[:3]
+    out, many = [], len(t.ys) > 3
     if t.kind == 'line':
         for y, turns in zip(t.ys, t.turns):
             text = curve_words(y, turns, mark)
@@ -5132,7 +5197,7 @@ def findings(t, mark):
             some = ['%s ± %s for %s' % (mark(m, y.show(m)), with_unit(y, mark(sd, y.show(sd))), y.name) for y in t.ys if y.rows for m, sd, *_ in [spread(y)]]
             out.append('Mean and standard deviation are %s.' % (join(some) if len(t.ys) > 1 else some[0].rpartition(' for ')[0]))
         elif not t.turns and not t.timed:
-            out += [value_words(y, mark, True) for y in few if y.rows]
+            out += [extremes(t, mark)] if many else [value_words(y, mark, True) for y in t.ys]
     elif t.kind == 'points' and len(t.ys) == 1:
         y = t.ys[0]
         r, mean, k = agreement(y)
@@ -5143,8 +5208,8 @@ def findings(t, mark):
             out.append('The mean absolute difference between %s and %s is %s, and the largest is %s, %s.' % (
                 y.name, y.x.name, mark(mean, with_unit(y, y.show(mean))), mark(most, with_unit(y, y.show(most))), 'for ' + label if label else 'at %s = %s' % (y.x.name, with_unit(y.x, y.x.show(y.x.values[k])))))
     elif t.kind in ('bars', 'none'):
-        out += [value_words(y, mark) for y in few if y.rows]
-    return ' '.join(out)
+        out += [extremes(t, mark)] if many else [value_words(y, mark) for y in t.ys]
+    return ' '.join(x for x in out if x)
 
 
 def one_unit(ys):
@@ -5183,17 +5248,26 @@ def summary(t, mark):
     return None
 
 
-def value_table(t, mark, lines=False):
-    """(head, rows) with the values themselves, next to the words that stand in the same rows."""
-    sheet = t.sheets[0]
-    rows = [k for k in range(len(sheet.at)) if any(k in y.rows for y in t.ys)] if len(t.ys) > 1 else t.ys[0].rows
+def value_table(t, mark, lines=False, most=500):
+    """(head, rows, note) with the values themselves, next to the words that stand in the same rows: as many as a page has room for."""
+    sheet, rows = t.sheets[0], filled(t.ys)
+    note = 'The first %d of %d rows. ' % (most, len(rows)) * (len(rows) > most)
+    rows = rows[:most]
     words_ = [c for c in sheet.columns if not c.values and c.at != t.x.at]
     first = [c for c in words_ if c.at < t.x.at and t.x.values]
     rest = [c for c in words_ if c not in first]
 
-    head = [c.name for c in first] + [t.x.title] + [y.title for y in t.ys] + [c.name for c in rest] + ['Line'] * lines
+    wide = lambda title, cells: 8 + max(text_width(x, 7.5) for x in re.findall(r'[^\s/]+/?', title) + cells + [' '])
+    room, ys = WIDE - sum(min(90, wide(c.name, [c.cells[k] for k in rows])) for c in words_ + [t.x]) - 25 * lines, []          # words go on in the next line
+    for y in t.ys:
+        room -= wide(y.title, ['' if y.values[k] is None else y.full(k, lambda v, text: text) for k in rows])
+        if room < 0 and len(ys) > 2:
+            note += 'The first %s of %s columns.' % (number(len(ys)), number(len(t.ys)))
+            break
+        ys.append(y)
+    head = [c.name for c in first] + [t.x.title] + [y.title for y in ys] + [c.name for c in rest] + ['Line'] * lines
     x = lambda k: mark(t.x.num(k), t.x.text(k)) if t.x.values and t.x.values[k] is not None and t.kind in ('line', 'points') else t.x.cells[k]
-    return head, [[c.cells[k] for c in first] + [x(k)] + ['' if y.values[k] is None else y.full(k, mark) for y in t.ys] + [c.cells[k] for c in rest] + [str(sheet.at[k])] * lines for k in rows]
+    return head, [[c.cells[k] for c in first] + [x(k)] + ['' if y.values[k] is None else y.full(k, mark) for y in ys] + [c.cells[k] for c in rest] + [str(sheet.at[k])] * lines for k in rows], note.strip()
 
 
 def plot_results(d, t, many):
@@ -5272,8 +5346,7 @@ def supporting(d):
         d.add('p', 'The coordinates of all %s are in structures.xyz.' % count(len(shown), 'structure'))
     for t in p.tables:
         for caption in t.later:
-            head, rows = value_table(t, d.marks.mark, True)
-            d.table(caption, head, rows[:500], 'The first 500 of %d rows.' % len(rows) if len(rows) > 500 else '', prefix='S')
+            d.table(caption, *value_table(t, d.marks.mark, True), prefix='S')
             t.shown.append('Table ' + d.blocks[-1][1])
     if p.tables:
         d.table('Files with the values of figures and tables.', ['Shown in', 'File', 'Lines', 'Columns'], [
@@ -6941,14 +7014,15 @@ def report(p):
             out.append('  %s%s %s%s' % (s.label, ' ' * (max(size.values()) - size[s.label]), '%9.*f' % (2 if g.unit != 'meV' else 0, s.dE) if s.dE is not None else '%16.6f hartree' % s.value,
                                         '%8s %%' % percent(s.share) if s.share is not None else ''))
     for t in p.tables:
-        head, rows = (summary(t, lambda x, text: text) or ('', '', []))[1:3] if t.kind == 'line' else value_table(t, lambda x, text: text)
+        head, rows = (summary(t, lambda x, text: text) or ('', '', []))[1:3] if t.kind == 'line' else value_table(t, lambda x, text: text, most=18)[:2]
+        some = len(rows) if t.kind == 'line' else len(filled(t.ys))
         out.append('%s: %s' % (t.name, count(max(len(y.rows) for y in t.ys), 'value')) + (', %s' % count(len(t.ys), 'column' if t.kind in ('bars', 'none') else 'curve') if len(t.ys) > 1 else ''))
         rows = [[unmarked(small(x)) for x in r] for r in [head] + rows]
         wide = [max(text_columns(r[k]) for r in rows) for k in range(len(head))]
-        cut_ = 16 if len(rows) > 18 else 18
+        cut_ = 16 if some > 17 else 18                          # with the head
         for r in rows[:cut_]:
             out.append('  ' + '  '.join(x + ' ' * (w - text_columns(x)) if n == 0 or is_text([y[n] for y in rows[1:]]) else ' ' * (w - text_columns(x)) + x for n, (x, w) in enumerate(zip(r, wide))).rstrip())
-        out += ['  and %d more rows' % (len(rows) - cut_)] * (len(rows) > cut_)
+        out += ['  and %d more rows' % (some + 1 - cut_)] * (some + 1 > cut_)
     checks = to_check(p)
     if checks:
         out += ['', 'To check'] + ['  - ' + c for c in checks]

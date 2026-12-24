@@ -3202,7 +3202,7 @@ class Tables(WithTables):
     def test_what_is_no_table(self):
         for name, text, why in (('a.txt', 'some notes', 'a.txt holds no table: there are no columns with numbers.'), ('b.csv', '', 'b.csv holds no table: there are no columns with numbers.'),
                                 ('c.csv', 'State,Note\nR,first\nP,last\n', 'c.csv holds no table: there are no columns with numbers.'), ('d.csv', b'\x00\x01\x02', 'd.csv is not a text file.'),
-                                ('e.csv', '1.0\n2.0\n3.0\n', 'e.csv holds no table: there are no columns with numbers.')):
+                                ('e.csv', '1.0\n2.0\n3.0\n', 'e.csv holds no table: there are no columns with numbers.'), ('f.csv', 'sep=;\nState;G\n', 'f.csv holds no table: there are no columns with numbers.')):
             with self.assertRaises(qp.InputError) as e:
                 qp.read_table(self.put(name, text))
             self.assertEqual(str(e.exception), why)
@@ -3210,6 +3210,13 @@ class Tables(WithTables):
         self.assertEqual((t.columns[0].cells, t.notes), (['R', 'TS'], ['two.csv holds another table from line 5 on, which was not read.']))
         t = qp.read_table(self.put('gap.csv', 'State,G\nPath A,\nR,0\n\nTS,17.5\nP,\n'))
         self.assertEqual((t.columns[0].cells, t.at), (['Path A', 'R', 'TS', 'P'], [2, 3, 5, 6]))
+
+
+    def test_numbers_beyond_all_quantities(self):
+        """Programs write 1e308 where a value is infinite, and 1e-320 where it is nothing."""
+        self.assertEqual([qp.numeral(x) for x in ('6.022e23', '-1e99', '1e308', '-1.797E+308', '1e-90', '1e-320')], [6.022e23, -1e99, None, None, 1e-90, 0.])
+        t = qp.read_table(self.put('t.csv', 'x,y\n1,2\n2,1e308\n3,4 ± 1e200\n4,5\n'))
+        self.assertEqual((t.columns[1].values, t.columns[1].bad), ([2., None, None, 5.], [1, 2]))
 
 
 class TablesOfStates(WithTables):
@@ -3407,6 +3414,25 @@ class TablesOfValues(WithTables):
         text = 'CV (Å),%s\n' % ','.join('run %d (kcal/mol)' % n for n in range(1, 6)) + ''.join('%d,%s\n' % (k, ','.join(str(k * (4 - k) + n) for n in range(5))) for k in range(5))
         _, words, tables = self.paper(text)                    # many curves: a row for each
         self.assertEqual((tables[0][0], tables[0][1][1]), (['kcal/mol', 'Lowest', 'at CV (Å)', 'Highest', 'at CV (Å)'], ['run 2', '1', '0', '5', '2']))
+        self.assertIn('from 0 to 4 Å. The highest of all values is 8 kcal/mol (run 5, at 2 Å), and the lowest is 0 kcal/mol (run 1, at 0 Å).\n', words)
+
+    def test_many_columns(self):
+        """The figure and the table show as many as they have room for, and say so."""
+        names = lambda n, unit=' (kcal/mol)': ','.join('E%d%s' % (k, unit) for k in range(1, n + 1))
+        rows = lambda n: ''.join('M%d,%s\n' % (r, ','.join('%.1f' % (r * k - 12) for k in range(1, n + 1))) for r in range(1, 5))
+        d, words, tables = self.paper('Mutant,%s\n%s' % (names(7), rows(7)))
+        self.assertIn('Figure 1 and Table 1 show E1, E2, E3, E4, E5, E6 and E7 by Mutant. The highest of all values is 16.0 kcal/mol (E7, for M4), and the lowest is −11.0 kcal/mol (E1, for M1).', words)
+        self.assertIn('The figure shows the first five of seven columns.', words)
+        self.assertEqual(len(tables[0][0]), 8)
+        d, words, tables = self.paper('Mutant,%s\n%s' % (names(40), rows(40)))
+        self.assertTrue(10 < len(tables[0][0]) < 25, tables[0][0])
+        self.assertIn('The first %d of 40 columns.' % (len(tables[0][0]) - 1), words)
+        noted = ''.join('M%d,%s,%s\n' % (r, ','.join('1.5' for _ in range(8)), 'a remark about this row ' * 8) for r in range(3))
+        self.assertEqual(len(self.paper('Mutant,%s,Remark\n%s' % (names(8), noted))[2][0][0]), 10)          # words go on in the next line
+        _, words, _ = self.paper('Mutant,A (kcal/mol),B (nm),C (K),D (%%)\n%s' % rows(4))          # different units have no common lowest value
+        self.assertNotIn('of all values', words)
+        d, words, _ = self.paper('Time (ns),%s\n%s' % (','.join('Q%d (%s)' % (k, u) for k, u in enumerate(('nm', 'K', 'kcal/mol', '%', 'ps', 'eV', 'Å', 'M', 's-1', 'mM'))), ''.join('%d,%s\n' % (r, ','.join('%.2f' % (r % 3 + k) for k in range(10))) for r in range(9))))
+        self.assertIn('The figure shows eight of ten columns.', words)
 
     def test_the_text_about_points(self):
         d, words, tables = self.paper('Ligand,Exp (kcal/mol),Calc (kcal/mol)\nA,-8.0,-8.4\nB,-7.0,-6.9\nC,-6.0,-7.2\nD,-9.0,-9.3\n', plot='points', x='Exp', y='Calc')
@@ -3457,6 +3483,17 @@ class TablesOfValues(WithTables):
         self.assertEqual(self.one('Ligand,Exp (kcal/mol),Calc (kcal/mol)\n' + rows, plot='bars').kind, 'bars')
         self.assertEqual(self.one('Ligand,ΔG (kcal/mol),ΔH (kcal/mol)\n' + rows).kind, 'bars')
 
+    def test_columns_without_a_number_next_to_one_of_the_axis(self):
+        t = self.one('a (nm),b (nm),c (nm)\n1,,5\n2,,6\n3,,8\n,4,\n')
+        self.assertEqual(([y.name for y in t.ys], t.checks), (['c'], ['a.csv: no row has a number in both "a (nm)" and "b (nm)", so the column "b (nm)" was left out.']))
+        with self.assertRaises(qp.InputError) as e:
+            self.one('a (nm),b (nm)\n1,\n2,\n,3\n,4\n')
+        self.assertEqual(str(e.exception), 'a.csv has no numbers to draw against a.')
+
+    def test_the_text_about_huge_and_tiny_points(self):
+        for size in ('e90', 'e-90'):
+            self.assertIn('The correlation coefficient is 0.98.', self.paper('a,b\n3%s,3%s\n1%s,1%s\n4%s,5%s\n2%s,2%s\n' % ((size,) * 8))[1])
+
     def test_a_long_table_stands_in_the_supporting_information(self):
         d, words, _ = self.paper('Residue,ΔE (kcal/mol)\n' + ''.join('R%d,%.1f\n' % (k, -k / 10) for k in range(1, 61)))
         self.assertIn('Figure 1 shows ΔE by Residue, and Table S1 lists the values.', words)
@@ -3498,6 +3535,8 @@ class TablesInTheInput(WithTables):
                        ({'columns': {'a': [1, 2], 'b': [1]}}, 'The columns of a table must have the same length: "a" has 2 rows, "b" has 1.'), ({'columns': [1, 2]}, 'A table: "columns" must be an object like {"CV (Å)": [1.0, 1.5], "PMF (kcal/mol)": [0.0, 3.2]}, not [1, 2].')):
             with self.subTest(why):
                 self.assertEqual(self.error({'folder': self.dir, 'tables': [d]}), why)
+        self.put('n.csv', 'CV,A,B\n1,2,-0.5\n2,3,0.1\n3,5,0.2\n')
+        self.assertEqual(self.error({'folder': self.dir, 'tables': [{'file': 'n.csv', 'y': 'A', 'error': 'B'}]}), 'n.csv: the column "B" holds negative numbers, so it cannot be an error.')
         self.put('b.csv', 'State,Note\nR,first\n')
         self.assertEqual(self.error({'folder': self.dir, 'tables': [{'file': 'b.csv'}]}), 'b.csv holds no table: there are no columns with numbers.')
         self.assertEqual(self.error(self.at('b.csv')), 'b.csv holds no table: there are no columns with numbers.')
@@ -3714,6 +3753,8 @@ class FiguresOfTables(WithTables):
         for word in ('>RMSD (nm)<', '>T (K)<', '>Energy<', '>RMSD A<'):
             self.assertIn(word, f)
         self.assertEqual((f.count('rotate('), f.count('>Time (ns)<'), 'width="499pt"' in f), (3, 2, True))
+        f = self.draw('CV (Å),' + ','.join('window %d' % k for k in range(8)) + ''.join('\n%d,%s' % (x, ','.join('%.2f' % (x % 2 / 9 + k * (1 + (x / 9 - 1) ** 2)) for k in range(8))) for x in range(20)))
+        self.assertIn('width="241pt"', f)                       # the same quantity eight times, though the first one is flat
 
     def test_a_long_trajectory(self):
         """Thousands of points in one line of print: the highest and the lowest of them stay."""
@@ -3778,6 +3819,41 @@ class FiguresOfTables(WithTables):
         self.assertIn('>A65<', f)
         self.assertLessEqual(len(re.findall('>[ARND][0-9]+<', f)), 5)
         self.assertIn('>Residue<', f)
+
+    def test_long_names_and_many_rows_take_no_time(self):
+        start = time.process_time()
+        self.assertEqual(qp.cut_text('a' * 20000, 7.5, 30), 'aaaaa…')
+        p = qp.load(self.put('states.csv', 'State,ΔG (kcal/mol)\n' + ''.join('compound %d,%.1f\n' % (k, k % 37) for k in range(2000))))
+        qp.render_html(qp.compose(p))
+        self.assertLess(time.process_time() - start, 6)         # without care: a minute
+        long = '#! FIELDS time d1 d2\n' + ''.join(' %.6f %.6f %.6f\n' % (k / 50, 3 + math.sin(k), k % 7) for k in range(100000))
+        start = time.process_time()
+        qp.render_html(qp.compose(qp.load(self.put('colvar', long))))
+        self.assertLess(time.process_time() - start, 6)
+
+    def test_no_table_is_too_long(self):
+        """The paper stays small, and is made in a second or two."""
+        r = random.Random(3)
+        for name, text, kind in (('points', 'a (Å),b (Å),c (Å)\n' + ''.join('%.4f,%.4f,%.4f\n' % (r.random(), r.random(), k) for k in range(30000)), 'points'),
+                                 ('bars', 'Residue,ΔΔG (kcal/mol),error\n' + ''.join('Arg%d,%.2f,0.1\n' % (k, r.gauss(0, 1)) for k in range(20000)), 'bars'),
+                                 ('path', 'State,ΔG (kcal/mol)\nR,0\n' + ''.join('IM%d,%.2f\n' % (k % 25, r.random()) for k in range(20000)) + 'TS1,12\nP,1\n', 'bars'),
+                                 ('conformers', 'Conformer,E (hartree)\n' + ''.join('c%d,%.6f\n' % (k, r.random() / 100 - 100) for k in range(4000)), None)):
+            with self.subTest(name):
+                file = self.put(name + '.csv', text)
+                start = time.process_time()
+                p = qp.load(file)
+                self.assertEqual(p.tables[0].kind if p.tables else None, kind)
+                page = qp.render_html(qp.compose(p))
+                self.assertLess(len(qp.report(p)), 20000 if kind else 200000)
+                self.assertLess(len(page), 800000 if kind else 2000000)
+                self.assertLess(time.process_time() - start, 5)
+                if kind:
+                    self.assertIn('The first 500 of ', page)
+
+    def test_plain_numbers_are_read_the_same_in_both_ways(self):
+        for cells in (['1', '-2.5', '+3e-5', '0', '.5', '7.'], ['1', '1_000', '2'], ['1', 'nan', '3'], ['1', '1e308', '1e-320'], ['1', '٣', '−2'], ['1', '', '3']):
+            t = qp.read_table(self.put('a.csv', 'x,y\n' + ''.join('%d,%s\n' % x for x in enumerate(cells))))
+            self.assertEqual(t.columns[1].values, [qp.numeral(x) for x in cells])
 
     def test_whatever_the_numbers_are(self):
         """Scales, signs, lengths and names at random: every figure is sound."""
