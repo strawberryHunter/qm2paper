@@ -864,7 +864,7 @@ class Clicks:
         self.write('kin.csv', self.KIN)
         self.write('pmf.csv', self.PMF)
         page = self.start('--gui', self.dir)
-        self.becomes(self.figures, ['kcat and Km by Variant', 'PMF against CV'])
+        self.becomes(self.figures, ['kcat and Km by variant', 'PMF against CV'])
         self.becomes(self.names, ['kcat (s⁻¹)', 'Km (mM)', 'PMF (kcal/mol)'])
         self.picture('two')
         page.fill('[data-key=figure1]', 'The barrier')
@@ -890,23 +890,23 @@ class Clicks:
         self.becomes(self.names, ['Km (mM)', 'Free energy (kcal/mol)'])
         self.says('Figure 1 shows Km against kcat')
         page.select_option('[data-key=x0]', label='Variant')
-        self.says('Figure 1 and Table 1 show Km by Variant')
+        self.says('Figure 1 and Table 1 show Km by variant')
         page.select_option('[data-key=add0]', label='kcat (s⁻¹)')
         self.becomes(self.names, ['Km (mM)', 'kcat (s⁻¹)', 'Free energy (kcal/mol)'])
         self.says('12.3 ± 0.4')                                 # with its error
         page.locator('.row input').first.press('Alt+ArrowDown')
         self.becomes(self.names, ['kcat (s⁻¹)', 'Km (mM)', 'Free energy (kcal/mol)'])
-        self.says('kcat and Km by Variant')
+        self.says('kcat and Km by variant')
         self.picture('changed')
         page.reload()
-        self.becomes(self.figures, ['kcat and Km by Variant', 'The barrier'])
+        self.becomes(self.figures, ['kcat and Km by variant', 'The barrier'])
         self.becomes(self.names, ['kcat (s⁻¹)', 'Km (mM)', 'Free energy (kcal/mol)'])
 
     def test_a_figure_that_is_left_out(self):
         self.write('kin.csv', self.KIN)
         self.write('pmf.csv', self.PMF)
         page = self.start('--gui', self.dir)
-        self.becomes(self.figures, ['kcat and Km by Variant', 'PMF against CV'])
+        self.becomes(self.figures, ['kcat and Km by variant', 'PMF against CV'])
         self.paper()
         page.locator('section:has([data-key=figure0]) .head button').click()
         self.becomes(self.figures, ['PMF against CV'])
@@ -914,9 +914,9 @@ class Clicks:
         page.reload()
         self.becomes(self.figures, ['PMF against CV'])
         self.paper()
-        page.click('.item:has(b:text-is("kcat and Km by Variant")) button')
-        self.becomes(self.figures, ['kcat and Km by Variant', 'PMF against CV'])
-        self.says('Figure 1 and Table 1 show kcat and Km by Variant')
+        page.click('.item:has(b:text-is("kcat and Km by variant")) button')
+        self.becomes(self.figures, ['kcat and Km by variant', 'PMF against CV'])
+        self.says('Figure 1 and Table 1 show kcat and Km by variant')
         self.leave_out(1, ['kcat (s⁻¹)', 'PMF (kcal/mol)'])
         self.becomes(lambda: page.locator('.row button').count(), 0)            # the last column stays
         self.assertEqual(page.eval_on_selector_all('[data-key=add0] option', 'all => all.map(x => x.textContent)'), ['Choose', 'kcat err', 'Km (mM)'])
@@ -963,7 +963,7 @@ class Clicks:
         gau(self.at('R.log'), -158., '# opt b3lyp/6-31g(d)', chain(180))
         page = self.start(cwd=self.at('all'))
         page.set_input_files('#filesinput', [self.at('pmf.csv'), self.at('kin.csv')])
-        self.becomes(self.figures, ['kcat and Km by Variant', 'PMF against CV'])
+        self.becomes(self.figures, ['kcat and Km by variant', 'PMF against CV'])
         self.assertEqual(page.inner_text('#where'), 'tables')
         name, data = self.saved('#docx')
         self.assertEqual(name, 'tables.docx')
@@ -977,7 +977,7 @@ class Clicks:
             for part, text in base.Workbooks.BOOK.items():
                 z.writestr(part, text.replace('State', 'Variant'))
         page.set_input_files('#filesinput', self.at('book.xlsx'))
-        self.becomes(lambda: (page.inner_text('#where'), self.figures(), page.inner_text('#wrong')), ('book', ['ΔG and Yield by Variant'], ''))
+        self.becomes(lambda: (page.inner_text('#where'), self.figures(), page.inner_text('#wrong')), ('book', ['ΔG and Yield by variant'], ''))
         self.assertIn('55.5', self.paper().inner_text('body'))
         with page.expect_file_chooser() as chooser:
             page.evaluate('document.getElementById("folderinput").click()')
@@ -1000,13 +1000,13 @@ class Clicks:
         self.says('The maximum at 2 Å lies 18.0 kcal/mol')
         self.assertEqual(page.inner_text('#where'), 'table')
         paste(self.KIN.replace(',', '\t'), self.paper())        # the keys go to the paper after a click on it
-        self.becomes(self.figures, ['kcat and Km by Variant'])
+        self.becomes(self.figures, ['kcat and Km by variant'])
         paste('only words', page)
         paste('12.5', page)
         page.focus('[data-key=authors]')
         page.keyboard.press('ControlOrMeta+v')
         self.becomes(lambda: page.input_value('[data-key=authors]'), '12.5')
-        self.assertEqual((self.figures(), page.is_visible('#wrong')), (['kcat and Km by Variant'], False))
+        self.assertEqual((self.figures(), page.is_visible('#wrong')), (['kcat and Km by variant'], False))
 
     # ---- the paper
 

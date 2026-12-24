@@ -1633,6 +1633,19 @@ KNOWN_UNITS = set('Å ang angstrom angstroms bohr pm nm µm μm um mm cm m fs ps
 SOMETIMES = {'A': r'(?i)dist|length|rms|radius|coord|\bcv|\bxi\b|ξ|^[rd]\b', 'D': r'(?i)dipole|[µμ]', 'min': r'(?i)time|^t$', 'h': r'(?i)time|^t$', 'd': r'(?i)time|^t$'}       # units only after such names
 
 
+COMMON = set('absolute absorbance acid activation activity additive angle area atom average barrier base binding bond calculated catalyst chain change charge collective compound computed concentration conformer '
+             'constant contact conversion coordinate count density depth deviation difference dihedral dipole distance electronic energy enthalpy entropy entry enzyme error experiment experimental fraction frame free frequency height '
+             'index intensity interaction inverse isomer length ligand mass maximum mean measured median method minimum model molecule moment mutant name number occupancy parameter percentage point population position potential '
+             'predicted pressure probability product property protein radius rate ratio reactant reaction relative replica residual residue root run sample score selectivity simulation size solvation solvent species square state '
+             'step structure substrate surface system temperature time torsion total transition value variable variant velocity volume water wavelength weight width window yield'.split())
+
+
+def in_text(name):
+    """The name of a column in a sentence: 'free energy' for 'Free energy', but 'Gibbs energy' and 'PMF'."""
+    known = lambda w: any(x in COMMON for x in (w, re.sub('s$', '', w), re.sub('ies$', 'y', w)))
+    return re.sub(r'[^\W\d_]+', lambda m: m.group().lower() if m.group()[1:].islower() and known(m.group().lower()) else m.group(), name)
+
+
 class Column:
     """One column of a table. values is None if it holds words."""
 
@@ -1654,6 +1667,10 @@ class Column:
     @property
     def title(self):
         return self.name + (' (%s)' % self.unit if self.unit else '')
+
+    @property
+    def word(self):
+        return in_text(self.name)
 
     @functools.cached_property
     def digits(self):
@@ -2129,8 +2146,8 @@ class Plot:
 
     def words(self):
         """'PMF against CV', 'kcat and Km by Variant'"""
-        what = join([y.name for y in self.ys]) if len(self.ys) < 4 and all(y.head for y in self.ys) else 'Values' if self.sheets[0].typed else stem_of(self.sheets[0].path)
-        return '%s %s %s' % (what, 'against' if self.kind in ('line', 'points') else 'by', self.x.name) if self.x.head else what
+        what = join([self.ys[0].name] + [y.word for y in self.ys[1:]]) if len(self.ys) < 4 and all(y.head for y in self.ys) else 'Values' if self.sheets[0].typed else stem_of(self.sheets[0].path)
+        return '%s %s %s' % (what, 'against' if self.kind in ('line', 'points') else 'by', self.x.word) if self.x.head else what
 
     @property
     def timed(self):
@@ -5191,8 +5208,8 @@ def with_unit(y, text):
 
 
 def at_x(y, k):
-    """The place of a value on its axis: '2.25 Å', or 'CV = 2.25' without a unit."""
-    return with_unit(y.x, y.x.text(k)) if y.x.unit else '%s = %s' % (y.x.name, y.x.text(k))
+    """The place of a value on its axis: '2.25 Å', or 'CV = 2.25' and 'residue 40' without a unit."""
+    return with_unit(y.x, y.x.text(k)) if y.x.unit else '%s%s%s' % (y.x.word, ' ' if y.x.word in COMMON else ' = ', y.x.text(k))
 
 
 def curve_words(y, turns, mark):
@@ -5224,7 +5241,7 @@ def curve_words(y, turns, mark):
     a, b = max(((a, b) for n, a in enumerate(turns) for b in turns[n + 1:]), key=height)
     c, e = max(((a, b) for n, b in enumerate(turns) for a in turns[n + 1:]), key=height)
     return 'The largest rise along %s is %s, from %s to %s, and in the opposite direction %s, from %s to %s.' % (
-        y.x.name, between(a.row, b.row), name(a), name(b), between(c.row, e.row), name(c), name(e))
+        y.x.word, between(a.row, b.row), name(a), name(b), between(c.row, e.row), name(c), name(e))
 
 
 def value_words(y, mark, curve=False):
@@ -5237,7 +5254,7 @@ def value_words(y, mark, curve=False):
         return '%s is %s in all rows.' % (y.name, say(low))
     pair = [('lowest', low), ('highest', high)]
     (a, i), (b, j) = pair if abs(y.values[low]) > abs(y.values[high]) else pair[::-1]
-    return 'The %s %s is %s, %s, and the %s %s, %s.' % (a, y.name, say(i), where(i), b, say(j), where(j))
+    return 'The %s %s is %s, %s, and the %s %s, %s.' % (a, y.word, say(i), where(i), b, say(j), where(j))
 
 
 TOLD = (r'(?i).*\b(exp|exptl|expt|meas|obs|ref)[a-z]*\b.*|.*실험.*', r'(?i).*\b(calc|pred|theor|comp|dft|model|fit|fep|sim)[a-z]*\b.*|.*계산.*')          # measured, calculated
@@ -5260,7 +5277,7 @@ def extremes(t, mark):
 
     def say(place):
         y, k = t.ys[place[1]], place[2]
-        return '%s (%s, %s)' % (mark(y.num(k), with_unit(y, y.text(k))), y.name, 'at ' + at_x(y, k) if t.kind == 'line' else 'for ' + y.x.cells[k])
+        return '%s (%s, %s)' % (mark(y.num(k), with_unit(y, y.text(k))), y.word, 'at ' + at_x(y, k) if t.kind == 'line' else 'for ' + y.x.cells[k])
 
     low, high = (f(all_, key=lambda x: x[0]) for f in (min, max))
     pair = [('lowest', low), ('highest', high)]
@@ -5288,9 +5305,9 @@ def findings(t, mark):
         for y, turns in zip(t.ys, t.turns):
             text = curve_words(y, turns, mark)
             if text:
-                out.append(text if len(t.ys) == 1 or text.startswith(y.name) else 'For %s, %s' % (y.name, text[:1].lower() + text[1:]))
+                out.append(text if len(t.ys) == 1 or text.startswith(y.name) else 'For %s, %s' % (y.word, text[:1].lower() + text[1:]))
         if t.timed and len(t.ys) < 5:
-            some = ['%s ± %s for %s' % (mark(m, y.show(m)), with_unit(y, mark(sd, y.show(sd))), y.name) for y in t.ys if y.rows for m, sd, *_ in [spread(y)]]
+            some = ['%s ± %s for %s' % (mark(m, y.show(m)), with_unit(y, mark(sd, y.show(sd))), y.word) for y in t.ys if y.rows for m, sd, *_ in [spread(y)]]
             out.append('Mean and standard deviation are %s.' % (join(some) if len(t.ys) > 1 else some[0].rpartition(' for ')[0]))
         elif not t.turns and not t.timed:
             out += [extremes(t, mark)] if many else [value_words(y, mark, True) for y in t.ys]
@@ -5302,7 +5319,7 @@ def findings(t, mark):
         if mean is not None:
             most, label = Num(abs(y.values[k] - y.x.values[k]), None, 'difference between %s and %s' % (y.name, y.x.name), (y.num(k), y.x.num(k))), next((c.cells[k] for c in y.table.columns if not c.values), '')
             out.append('The mean absolute difference between %s and %s is %s, and the largest is %s, %s.' % (
-                y.name, y.x.name, mark(mean, with_unit(y, y.show(mean))), mark(most, with_unit(y, y.show(most))), 'for ' + label if label else 'at %s = %s' % (y.x.name, with_unit(y.x, y.x.show(y.x.values[k])))))
+                y.word, y.x.word, mark(mean, with_unit(y, y.show(mean))), mark(most, with_unit(y, y.show(most))), 'for ' + label if label else 'at %s = %s' % (y.x.word, with_unit(y.x, y.x.show(y.x.values[k])))))
     elif t.kind in ('bars', 'none'):
         out += [extremes(t, mark)] if many else [value_words(y, mark) for y in t.ys]
     return ' '.join(x for x in out if x)
@@ -5326,21 +5343,21 @@ def summary(t, mark):
             return None
         noisy = [y for y in t.ys if sum((a - b) * (b - c) < 0 for a, b, c in zip(*[[y.values[k] for k in y.rows][i:] for i in range(3)])) > sum(x.word in ('Maximum', 'Minimum') for x in turning_points(y))]
         note = 'Rises and falls of less than %s are not listed.' % with_unit(noisy[0], noisy[0].show(least_turn(noisy[0]))) if noisy else ''
-        return 'Maxima and minima of %s.' % listed([y.name for y in t.ys]), [''] * many + ['', t.x.title, unit or 'Value' if many else t.ys[0].title], rows, note
+        return 'Maxima and minima of %s.' % listed([y.word for y in t.ys]), [''] * many + ['', t.x.title, unit or 'Value' if many else t.ys[0].title], rows, note
     if t.kind == 'line' and t.timed:
         rows = [[name(y)] + [mark(v, y.show(v)) for v in spread(y)] for y in t.ys if y.rows]
-        return 'Mean, standard deviation and range of %s.' % listed([y.name for y in t.ys]), [unit, 'Mean', 'Standard deviation', 'Lowest', 'Highest'], rows, ''
+        return 'Mean, standard deviation and range of %s.' % listed([y.word for y in t.ys]), [unit, 'Mean', 'Standard deviation', 'Lowest', 'Highest'], rows, ''
     if t.kind == 'line':
         ends = [(y, [f(y.rows, key=lambda k: y.values[k]) for f in (min, max)]) for y in t.ys if y.rows]
         rows = [[name(y)] + [x for k in pair for x in (mark(y.num(k), y.text(k)), mark(y.x.num(k), y.x.text(k)))] for y, pair in ends]
-        return 'Lowest and highest values of %s.' % listed([y.name for y in t.ys]), [unit, 'Lowest', 'at ' + t.x.title, 'Highest', 'at ' + t.x.title], rows, ''
+        return 'Lowest and highest values of %s.' % listed([y.word for y in t.ys]), [unit, 'Lowest', 'at ' + t.x.title, 'Highest', 'at ' + t.x.title], rows, ''
     if t.kind == 'points' and len(t.ys) > 1:
         rows = []
         for y in t.ys:
             r, mean, _ = agreement(y) if y.rows else (None, None, 0)
             rows.append([name(y), mark(r, show(r, 2)) if r is not None else '', mark(mean, y.show(mean)) if mean is not None else ''])
         some = any(r[2] for r in rows)
-        return 'Agreement with %s.' % t.x.name, [unit, 'Correlation coefficient'] + ['Mean absolute difference'] * some, [r[:2 + some] for r in rows], ''
+        return 'Agreement with %s.' % t.x.word, [unit, 'Correlation coefficient'] + ['Mean absolute difference'] * some, [r[:2 + some] for r in rows], ''
     return None
 
 
@@ -5373,17 +5390,17 @@ def plot_results(d, t, many):
     tail = 1 + sum(b[0] == 'tab' and b[1].startswith('S') for b in d.blocks) + sum(len(x.later) for x in d.p.tables)
     if many:
         d.add('h2', t.name)
-    names, n, short = listed([y.name for y in t.ys]), max(len(y.rows) for y in t.ys), summary(t, mark)
+    names, n, short = listed([y.word for y in t.ys]), max(len(y.rows) for y in t.ys), summary(t, mark)
     small_ = n <= LONG
     if t.kind in ('line', 'points'):
         x, least = [y.x.values[k] for y in t.ys for k in y.rows], min(len(y.rows) for y in t.ys)
-        text = 'Figure %d shows %s against %s for %s' % ((fig, names, t.x.name, number(n) + ' values') if len(t.parts) == 1 or not t.axis else (
-            fig, t.axis, t.x.name, '%s, %s values each' % (names, number(n) if least == n else '%s to %s' % (number(least), number(n)))))
+        text = 'Figure %d shows %s against %s for %s' % ((fig, names, t.x.word, number(n) + ' values') if len(t.parts) == 1 or not t.axis else (
+            fig, in_text(t.axis), t.x.word, '%s, %s values each' % (names, number(n) if least == n else '%s to %s' % (number(least), number(n)))))
         text += (' from %s to %s' % (t.x.show(min(x)), with_unit(t.x, t.x.show(max(x)))) if t.kind == 'line' else '') + '.'
     elif f:
-        text = 'Figure %d%s %s by %s%s.' % (fig, ' and Table %d show' % tab if small_ else ' shows', names, t.x.name, '' if small_ else ', and Table S%d lists the values' % tail)
+        text = 'Figure %d%s %s by %s%s.' % (fig, ' and Table %d show' % tab if small_ else ' shows', names, t.x.word, '' if small_ else ', and Table S%d lists the values' % tail)
     else:
-        text = 'Table %s lists %s by %s.' % (tab if small_ else 'S%d' % tail, names, t.x.name)
+        text = 'Table %s lists %s by %s.' % (tab if small_ else 'S%d' % tail, names, t.x.word)
     d.add('p', ' '.join(x for x in (text, findings(t, mark)) if x))
     if f:
         d.figure(f, caption_of(t))
@@ -5551,7 +5568,7 @@ def auto_abstract(d):
         text = findings(t, d.marks.mark)
         n = max(len(y.rows) for y in t.ys)
         out.append(('%s: ' % t.name if len(d.p.tables) + len(sets) > 1 else '') + (text or '%s %s given for %s %s of %s.' % (
-            listed([y.name for y in t.ys]), 'is' if len(t.ys) == 1 else 'are', number(n), 'values' if t.x.values else 'entries', t.x.name)))
+            listed([y.word for y in t.ys]), 'is' if len(t.ys) == 1 else 'are', number(n), 'values' if t.x.values else 'entries', t.x.word)))
     return ' '.join(out)
 
 

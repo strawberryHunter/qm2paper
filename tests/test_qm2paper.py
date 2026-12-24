@@ -3389,13 +3389,13 @@ class TablesOfValues(WithTables):
     def test_what_is_drawn_against_what(self):
         for text, kind, name, x, ys in (
                 (self.PMF, 'line', 'PMF against CV', 'CV', ['PMF']),
-                ('Time (ns),RMSD A (nm),RMSD B (nm)\n0,0.1,0.2\n1,0.2,0.3\n2,0.2,0.4\n', 'line', 'RMSD A and RMSD B against Time', 'Time', ['RMSD A', 'RMSD B']),
+                ('Time (ns),RMSD A (nm),RMSD B (nm)\n0,0.1,0.2\n1,0.2,0.3\n2,0.2,0.4\n', 'line', 'RMSD A and RMSD B against time', 'Time', ['RMSD A', 'RMSD B']),
                 ('Exp,Calc\n1.0,1.2\n3.0,2.9\n2.0,2.4\n', 'points', 'Calc against Exp', 'Exp', ['Calc']),
-                ('Variant,kcat (s-1),Km (mM)\nWT,12.3,4.1\nH7R,0.4,8.8\n', 'bars', 'kcat and Km by Variant', 'Variant', ['kcat', 'Km']),
-                ('Entry,Ligand,ΔG (kcal/mol)\n1,A6P,-8.1\n2,F6P,-7.4\n', 'bars', 'ΔG by Ligand', 'Ligand', ['ΔG']),
-                ('Compound,ΔG (kcal/mol)\n1,-8.1\n2,-7.4\n3,-7.0\n', 'bars', 'ΔG by Compound', 'Compound', ['ΔG']),
-                ('Residue,ΔE (kcal/mol)\nR220,-7.5\nP45,0.3\nE155,2.1\n', 'bars', 'ΔE by Residue', 'Residue', ['ΔE']),
-                ('ΔE (kcal/mol),Residue\n-7.5,R220\n0.3,P45\n', 'bars', 'ΔE by Residue', 'Residue', ['ΔE']),
+                ('Variant,kcat (s-1),Km (mM)\nWT,12.3,4.1\nH7R,0.4,8.8\n', 'bars', 'kcat and Km by variant', 'Variant', ['kcat', 'Km']),
+                ('Entry,Ligand,ΔG (kcal/mol)\n1,A6P,-8.1\n2,F6P,-7.4\n', 'bars', 'ΔG by ligand', 'Ligand', ['ΔG']),
+                ('Compound,ΔG (kcal/mol)\n1,-8.1\n2,-7.4\n3,-7.0\n', 'bars', 'ΔG by compound', 'Compound', ['ΔG']),
+                ('Residue,ΔE (kcal/mol)\nR220,-7.5\nP45,0.3\nE155,2.1\n', 'bars', 'ΔE by residue', 'Residue', ['ΔE']),
+                ('ΔE (kcal/mol),Residue\n-7.5,R220\n0.3,P45\n', 'bars', 'ΔE by residue', 'Residue', ['ΔE']),
                 ('Titles,,\nT (K),k,\n300,0.1,\n310,0.2,\n', 'line', 'Titles', 'T', ['k'])):
             with self.subTest(text[:40]):
                 t = self.one(text)
@@ -3466,7 +3466,7 @@ class TablesOfValues(WithTables):
         """Time is no reaction coordinate: the mean says more than the maxima."""
         text = 'Time (ns),RMSD A (nm),RMSD B (nm)\n' + ''.join('%g,%.3f,%.3f\n' % (k / 10, .2 + .05 * (-1) ** k, .3 + .02 * (k % 3)) for k in range(1, 1001))
         d, words, tables = self.paper(text)
-        self.assertIn('Figure 1 shows RMSD A and RMSD B against Time for 1000 values from 0.1 to 100.0 ns.', words)
+        self.assertIn('Figure 1 shows RMSD A and RMSD B against time for 1000 values from 0.1 to 100.0 ns.', words)
         self.assertIn('Mean and standard deviation are 0.200 ± 0.050 nm for RMSD A and 0.320 ± 0.016 nm for RMSD B.', words)
         self.assertEqual(tables[0], (['nm', 'Mean', 'Standard deviation', 'Lowest', 'Highest'], [['RMSD A', '0.200', '0.050', '0.150', '0.250'], ['RMSD B', '0.320', '0.016', '0.300', '0.340']]))
         mean = next(x for x in d.marks if x.how.startswith('mean'))
@@ -3475,7 +3475,7 @@ class TablesOfValues(WithTables):
     def test_the_text_about_a_jagged_curve(self):
         """With ups and downs everywhere only the highest and the lowest value are worth a word."""
         _, words, tables = self.paper('Residue,RMSF (nm)\n' + ''.join('%d,%.3f\n' % (k, .1 + .05 * (k % 2) + .2 * (k == 40) - .04 * (k == 71)) for k in range(1, 101)))
-        self.assertIn('Figure 1 shows RMSF against Residue for 100 values from 1 to 100. The highest RMSF is 0.300 nm, at Residue = 40, and the lowest 0.100 nm, at Residue = 2.', words)
+        self.assertIn('Figure 1 shows RMSF against residue for 100 values from 1 to 100. The highest RMSF is 0.300 nm, at residue 40, and the lowest 0.100 nm, at residue 2.', words)
         self.assertEqual(tables[0], (['nm', 'Lowest', 'at Residue', 'Highest', 'at Residue'], [['RMSF', '0.100', '2', '0.300', '40']]))
 
     def test_the_text_about_two_curves(self):
@@ -3490,12 +3490,25 @@ class TablesOfValues(WithTables):
         self.assertEqual((tables[0][0], tables[0][1][1]), (['kcal/mol', 'Lowest', 'at CV (Å)', 'Highest', 'at CV (Å)'], ['run 2', '1', '0', '5', '2']))
         self.assertIn('from 0 to 4 Å. The highest of all values is 8 kcal/mol (run 5, at 2 Å), and the lowest is 0 kcal/mol (run 1, at 0 Å).\n', words)
 
+    def test_names_in_sentences(self):
+        """A heading begins with a capital letter, a word in a sentence does not, unless it is a name."""
+        for name, word in (('Free energy', 'free energy'), ('Binding Energies', 'binding energies'), ('Gibbs energy', 'Gibbs energy'), ('PMF', 'PMF'), ('RMSD of Residue 12', 'RMSD of residue 12'), ('kcat', 'kcat'), ('Arg220', 'Arg220'), ('ΔG', 'ΔG'),
+                           ('Time', 'time'), ('CV', 'CV'), ('Km', 'Km'), ('Hammett constant', 'Hammett constant'), ('T', 'T'), ('결합 에너지', '결합 에너지')):
+            self.assertEqual(qp.in_text(name), word)
+        d, words, tables = self.paper('Distance (Å),Free Energy (kcal/mol)\n1,0\n2,18\n3,-2\n')
+        self.assertEqual(d.p.tables[0].name, 'Free Energy against distance')
+        self.assertIn('Figure 1 shows free energy against distance for three values from 1 to 3 Å.', words)
+        self.assertIn('Maxima and minima of free energy.', words)
+        self.assertEqual(tables[0][0], ['', 'Distance (Å)', 'Free Energy (kcal/mol)'])
+        words = self.paper('Variant,Rate (s-1),Yield (%)\nWT,2,80\nH7R,1,40\n')[1]
+        self.assertIn('Figure 1 and Table 1 show rate and yield by variant. The highest rate is 2 s⁻¹, for WT, and the lowest 1 s⁻¹, for H7R. The highest yield is 80%, for WT', words)
+
     def test_many_columns(self):
         """The figure and the table show as many as they have room for, and say so."""
         names = lambda n, unit=' (kcal/mol)': ','.join('E%d%s' % (k, unit) for k in range(1, n + 1))
         rows = lambda n: ''.join('M%d,%s\n' % (r, ','.join('%.1f' % (r * k - 12) for k in range(1, n + 1))) for r in range(1, 5))
         d, words, tables = self.paper('Mutant,%s\n%s' % (names(7), rows(7)))
-        self.assertIn('Figure 1 and Table 1 show E1, E2, E3, E4, E5, E6 and E7 by Mutant. The highest of all values is 16.0 kcal/mol (E7, for M4), and the lowest is −11.0 kcal/mol (E1, for M1).', words)
+        self.assertIn('Figure 1 and Table 1 show E1, E2, E3, E4, E5, E6 and E7 by mutant. The highest of all values is 16.0 kcal/mol (E7, for M4), and the lowest is −11.0 kcal/mol (E1, for M1).', words)
         self.assertIn('The figure shows the first five of seven columns.', words)
         self.assertEqual(len(tables[0][0]), 8)
         d, words, tables = self.paper('Mutant,%s\n%s' % (names(40), rows(40)))
@@ -3519,7 +3532,7 @@ class TablesOfValues(WithTables):
 
     def test_the_text_about_values_by_name(self):
         d, words, tables = self.paper('Variant,kcat (s-1),kcat err,Km (mM),Source\nWT,12.3,0.4,4.1,this work\nH7R,0.4,0.1,8.8,ref 3\nS67T,5.0,,3.9,\n')
-        self.assertIn('Figure 1 and Table 1 show kcat and Km by Variant. The highest kcat is 12.3 s⁻¹, for WT, and the lowest 0.4 s⁻¹, for H7R. The highest Km is 8.8 mM, for H7R, and the lowest 3.9 mM, for S67T.', words)
+        self.assertIn('Figure 1 and Table 1 show kcat and Km by variant. The highest kcat is 12.3 s⁻¹, for WT, and the lowest 0.4 s⁻¹, for H7R. The highest Km is 8.8 mM, for H7R, and the lowest 3.9 mM, for S67T.', words)
         self.assertEqual(tables[0], (['Variant', 'kcat (s⁻¹)', 'Km (mM)', 'Source'], [['WT', '12.3 ± 0.4', '4.1', 'this work'], ['H7R', '0.4 ± 0.1', '8.8', 'ref 3'], ['S67T', '5.0', '3.9', '']]))
         _, words, _ = self.paper('Ligand,ΔG (kcal/mol)\nA6P,-8.1\nF6P,-7.4\n')
         self.assertIn('The lowest ΔG is −8.1 kcal/mol, for A6P, and the highest −7.4 kcal/mol, for F6P.', words)
@@ -3570,7 +3583,7 @@ class TablesOfValues(WithTables):
 
     def test_a_long_table_stands_in_the_supporting_information(self):
         d, words, _ = self.paper('Residue,ΔE (kcal/mol)\n' + ''.join('R%d,%.1f\n' % (k, -k / 10) for k in range(1, 61)))
-        self.assertIn('Figure 1 shows ΔE by Residue, and Table S1 lists the values.', words)
+        self.assertIn('Figure 1 shows ΔE by residue, and Table S1 lists the values.', words)
         self.assertEqual([(b[1], len(b[4])) for b in d.blocks if b[0] == 'tab'][0], ('S1', 60))
 
     def test_where_the_values_stand(self):
@@ -3731,16 +3744,16 @@ class TablesInTheInput(WithTables):
         self.assertEqual(rows[1:], [
             ['PMF against CV', 'minimum at 1.50 Å', 'PMF', '0.0', 'kcal/mol', 'pmf.csv', 12], ['PMF against CV', 'maximum at 2.25 Å', 'PMF', '18.0', 'kcal/mol', 'pmf.csv', 27],
             ['PMF against CV', 'minimum at 3.00 Å', 'PMF', '-2.5', 'kcal/mol', 'pmf.csv', 42],
-            ['kcat by Variant', 'WT', 'kcat', '12.3', 's⁻¹', 'kin.csv', 2], ['kcat by Variant', 'H7R', 'kcat', '0.4', 's⁻¹', 'kin.csv', 3],
-            ['RMSD against Time', 'mean', 'RMSD', '0.200000', 'nm', '', ''], ['RMSD against Time', 'standard deviation', 'RMSD', '0.100000', 'nm', '', ''],
-            ['RMSD against Time', 'lowest', 'RMSD', '0.1', 'nm', 'md.csv', 2], ['RMSD against Time', 'highest', 'RMSD', '0.3', 'nm', 'md.csv', 4]])
+            ['kcat by variant', 'WT', 'kcat', '12.3', 's⁻¹', 'kin.csv', 2], ['kcat by variant', 'H7R', 'kcat', '0.4', 's⁻¹', 'kin.csv', 3],
+            ['RMSD against time', 'mean', 'RMSD', '0.200000', 'nm', '', ''], ['RMSD against time', 'standard deviation', 'RMSD', '0.100000', 'nm', '', ''],
+            ['RMSD against time', 'lowest', 'RMSD', '0.1', 'nm', 'md.csv', 2], ['RMSD against time', 'highest', 'RMSD', '0.3', 'nm', 'md.csv', 4]])
         said = qp.report(p)
         self.put('many.csv', 'Name,E (kcal/mol)\n' + ''.join('A%d,1.0\n' % k for k in range(40)))
         self.assertTrue(qp.report(qp.load('many.csv')).endswith('  A14            1.0\n  and 25 more rows'), qp.report(qp.load('many.csv')))
         self.put('many.csv', 'Name,E (kcal/mol)\n' + ''.join('A%d,1.0\n' % k for k in range(17)))
         self.assertTrue(qp.report(qp.load('many.csv')).endswith('  A16            1.0'))
         self.assertIn('PMF against CV: 51 values\n           CV (Å)  PMF (kcal/mol)\n  Minimum    1.50       0.0 ± 0.3\n  Maximum    2.25      18.0 ± 0.6\n  Minimum    3.00      −2.5 ± 0.9\n'
-                      'kcat by Variant: two values\n  Variant  kcat (s⁻¹)\n  WT       12.3 ± 0.4\n  H7R       0.4 ± 0.1\nRMSD against Time: three values\n  nm    Mean  Standard deviation  Lowest  Highest\n  RMSD  0.20', said)
+                      'kcat by variant: two values\n  Variant  kcat (s⁻¹)\n  WT       12.3 ± 0.4\n  H7R       0.4 ± 0.1\nRMSD against time: three values\n  nm    Mean  Standard deviation  Lowest  Highest\n  RMSD  0.20', said)
 
     def test_rows_and_cells_that_cannot_be_used(self):
         p = qp.load(self.put('a.csv', 'Variant,kcat (s-1)\nWT,12.3\nH7R,<0.1\nS67T,n/a\nK98A,5.0\n'))
@@ -4431,7 +4444,7 @@ class Interface(Reaction, WithTables):
         self.put('kin.csv', self.KIN)
         first = got = self.ask('/api/paper', {'spec': {'folder': self.dir}})[1]
         kin, pmf = got['tables']
-        self.assertEqual(kin, {'at': 0, 'name': 'kcat and Km by Variant', 'kind': 'bars', 'several': False, 'x': 'Variant', 'xname': 'Variant', 'axis': None, 'checks': [], 'curves': [
+        self.assertEqual(kin, {'at': 0, 'name': 'kcat and Km by variant', 'kind': 'bars', 'several': False, 'x': 'Variant', 'xname': 'Variant', 'axis': None, 'checks': [], 'curves': [
             {'label': 'kcat (s⁻¹)', 'ref': 'kcat (s-1)', 'error': 'kcat err', 'files': ['kin.csv']}, {'label': 'Km (mM)', 'ref': 'Km (mM)', 'error': '', 'files': ['kin.csv']}], 'columns': [
                 {'ref': 'Variant', 'title': 'Variant', 'numbers': False, 'error': ''}, {'ref': 'kcat (s-1)', 'title': 'kcat (s⁻¹)', 'numbers': True, 'error': 'kcat err'},
                 {'ref': 'kcat err', 'title': 'kcat err', 'numbers': True, 'error': ''}, {'ref': 'Km (mM)', 'title': 'Km (mM)', 'numbers': True, 'error': ''}]})
@@ -4444,7 +4457,7 @@ class Interface(Reaction, WithTables):
         self.assertEqual([(t['name'], t['x'], t['xname'], [(c['label'], c['ref'], c['error']) for c in t['curves']]) for t in got['tables'][:1]],
                          [('The barrier', 'CV (Å)', 'ξ (Å)', [('Free energy (kcal/mol)', 'PMF (kcal/mol)', '')])])
         words = re.sub('<[^>]+>', '', got['page'])
-        self.assertIn('Figure 1 shows Free energy against ξ', words)
+        self.assertIn('Figure 1 shows free energy against ξ', words)
         self.assertNotEqual(got['spec'], first['spec'])
         del got['spec']['tables'][0]['plot']                    # another column may ask for another kind of figure
         got['spec']['tables'][0].update(x=3, y=['PMF (kcal/mol)'])
@@ -4498,7 +4511,7 @@ class Interface(Reaction, WithTables):
         self.put('pmf.csv', self.PMF)
         self.put('kin.csv', self.KIN)
         got = self.ask('/api/paper', {'spec': {'folder': self.dir}})[1]
-        for unused, title in ((True, 'PMF against CV'), (False, 'kcat and Km by Variant and PMF against CV'), (True, 'Mine'), (False, 'Mine')):
+        for unused, title in ((True, 'PMF against CV'), (False, 'kcat and Km by variant and PMF against CV'), (True, 'Mine'), (False, 'Mine')):
             if unused:
                 got['spec']['tables'][0]['unused'] = True
             else:
