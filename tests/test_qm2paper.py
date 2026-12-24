@@ -3909,7 +3909,7 @@ class CommandLine(Reaction):
         self.assertEqual(len(set(columns)), 1, lines)
 
 
-class Interface(Reaction):
+class Interface(Reaction, WithTables):
     """The server behind the browser interface."""
 
     def setUp(self):
@@ -4186,8 +4186,12 @@ class Interface(Reaction):
         self.reaction()
         got = self.ask('/api/folder', {'path': self.dir})[1]
         self.assertEqual([(f['name'], f['outputs']) for f in got['folders']], [('P', 2), ('R', 3), ('TS', 2)])
-        self.assertEqual(got['parent'], os.path.dirname(self.dir))
+        self.assertEqual((got['parent'], got['tables']), (os.path.dirname(self.dir), []))
         self.assertEqual(self.ask('/api/folder', {'path': self.at('nowhere')})[0], 400)
+        for name in ('b.csv', 'a.tsv', 'P/c.csv', 'c.txt'):
+            self.put(name, self.PMF)
+        got = self.ask('/api/folder', {'path': self.dir})[1]
+        self.assertEqual((got['tables'], [f['outputs'] for f in got['folders']]), ([{'name': x, 'path': self.at(x)} for x in ('a.tsv', 'b.csv')], [3, 3, 2]))
 
     def upload(self, name, path):
         with open(path, 'rb') as f:
@@ -4266,6 +4270,120 @@ class Interface(Reaction):
             self.assertEqual([r['label'] for r in got['sets'][0]['states']], ['C4H2'])
             self.assertEqual((got['name'], got['place']), ('outputs', ''))
             self.assertNotIn(batch, got['page'])
+
+    PMF = 'CV (Å),PMF (kcal/mol),err\n1,0.0,0.1\n2,18.0,0.3\n3,-2.0,0.2\n'
+    KIN = 'Variant,kcat (s-1),kcat err,Km (mM)\nWT,12.3,0.4,4.1\nH7R,0.4,0.1,8.8\n'
+
+    def test_tables_in_the_window(self):
+        self.put('pmf.csv', self.PMF)
+        self.put('kin.csv', self.KIN)
+        first = got = self.ask('/api/paper', {'spec': {'folder': self.dir}})[1]
+        kin, pmf = got['tables']
+        self.assertEqual(kin, {'at': 0, 'name': 'kcat and Km by Variant', 'kind': 'bars', 'several': False, 'x': 'Variant', 'xname': 'Variant', 'axis': None, 'checks': [], 'curves': [
+            {'label': 'kcat (s⁻¹)', 'ref': 'kcat (s-1)', 'error': 'kcat err', 'files': ['kin.csv']}, {'label': 'Km (mM)', 'ref': 'Km (mM)', 'error': '', 'files': ['kin.csv']}], 'columns': [
+                {'ref': 'Variant', 'title': 'Variant', 'numbers': False, 'error': ''}, {'ref': 'kcat (s-1)', 'title': 'kcat (s⁻¹)', 'numbers': True, 'error': 'kcat err'},
+                {'ref': 'kcat err', 'title': 'kcat err', 'numbers': True, 'error': ''}, {'ref': 'Km (mM)', 'title': 'Km (mM)', 'numbers': True, 'error': ''}]})
+        self.assertEqual((pmf['at'], pmf['kind'], pmf['x'], pmf['xname'], [c['label'] for c in pmf['curves']]), (1, 'line', 'CV (Å)', 'CV (Å)', ['PMF (kcal/mol)']))
+        self.assertEqual((got['sets'], got['left'], got['idle'], got['spec']['sets']), ([], [], [], []))
+        t = got['spec']['tables'][1]                            # what the window does to it
+        t.update(name='The barrier', x={'ξ (Å)': 'CV (Å)'}, y=[{'Free energy (kcal/mol)': 'PMF (kcal/mol)'}], error=[''])
+        got['spec']['tables'].reverse()
+        got = self.ask('/api/paper', {'spec': got['spec']})[1]
+        self.assertEqual([(t['name'], t['x'], t['xname'], [(c['label'], c['ref'], c['error']) for c in t['curves']]) for t in got['tables'][:1]],
+                         [('The barrier', 'CV (Å)', 'ξ (Å)', [('Free energy (kcal/mol)', 'PMF (kcal/mol)', '')])])
+        words = re.sub('<[^>]+>', '', got['page'])
+        self.assertIn('Figure 1 shows Free energy against ξ', words)
+        self.assertNotEqual(got['spec'], first['spec'])
+        del got['spec']['tables'][0]['plot']                    # another column may ask for another kind of figure
+        got['spec']['tables'][0].update(x=3, y=['PMF (kcal/mol)'])
+        self.assertEqual(self.ask('/api/paper', {'spec': got['spec']})[1]['tables'][0]['kind'], 'points')
+
+    def test_curves_of_several_files_in_the_window(self):
+        for name in ('2', '10'):                                # a page would sort these names, so they come as a list
+            self.put('pmf_%s.csv' % name, self.PMF)
+        got = self.ask('/api/paper', {'spec': {'folder': self.dir}})[1]
+        t = got['tables'][0]
+        self.assertEqual((t['several'], t['axis'], [(c['label'], c['files']) for c in t['curves']]), (True, 'PMF', [('2', ['pmf_2.csv']), ('10', ['pmf_10.csv'])]))
+        self.assertEqual(got['spec']['tables'][0]['file'], [{'2': 'pmf_2.csv'}, {'10': 'pmf_10.csv'}])
+        got['spec']['tables'][0]['file'] = [{'WT': 'pmf_10.csv'}]
+        got = self.ask('/api/paper', {'spec': got['spec']})[1]
+        self.assertEqual(([c['label'] for c in got['tables'][0]['curves']], got['idle']), (['PMF (kcal/mol)'], ['pmf_2.csv']))
+
+    def test_tables_that_the_window_leaves_out(self):
+        rest = lambda x: {k: v for k, v in x.items() if k not in ('made by', 'left_out')}
+        self.put('pmf.csv', self.PMF)
+        self.put('kin.csv', self.KIN)
+        self.put('e.csv', TablesOfStates.PATH)
+        first = self.ask('/api/paper', {'spec': {'folder': self.dir}})[1]
+        spec = json.loads(json.dumps(first['spec']))
+        spec['tables'][0]['unused'] = True
+        got = self.ask('/api/paper', {'spec': spec})[1]
+        self.assertEqual(([(t['at'], t['name']) for t in got['tables']], [g['at'] for g in got['sets']], got['idle']), ([(1, 'PMF against CV')], [0], []))
+        self.assertEqual(rest(got['spec']), rest(spec))
+        self.assertNotIn('kin.csv', got['page'])
+        body = self.ask('/api/export', {'kind': 'json'}, raw=True)[1].decode()
+        self.assertEqual((body.count('unused'), body.count('//'), [t['name'] for t in json.loads(body)['tables']]), (0, 0, ['PMF against CV']))
+        for x in [spec['tables'][1]] + spec['sets'][0]['states'][1:]:
+            x['unused'] = True
+        got = self.ask('/api/paper', {'spec': spec})[1]
+        self.assertEqual((got['tables'], [len(g['states']) for g in got['sets']], rest(got['spec']), got['left'], got['idle']), ([], [1], rest(spec), [], []))
+        self.assertEqual(re.findall('e.csv#[0-9]left out by hand', re.sub('<[^>]+>', '', got['page'])), ['e.csv#%dleft out by hand' % k for k in range(3, 3 + len(spec['sets'][0]['states'][1:]))])
+        spec['sets'][0]['states'][0]['unused'] = True
+        self.assertEqual(self.ask('/api/paper', {'spec': spec}), (400, {'error': 'Everything was left out.', 'print': False}))
+        for x in spec['tables'] + spec['sets'][0]['states'][:2]:
+            x.pop('unused')
+        got = self.ask('/api/paper', {'spec': spec})[1]
+        self.assertEqual((len(got['tables']), [len(g['states']) for g in got['sets']], rest(got['spec'])), (2, [2], rest(spec)))
+        for x in spec['sets'][0]['states'][2:]:
+            x.pop('unused')
+        self.assertEqual(self.ask('/api/paper', {'spec': spec})[1]['spec'], first['spec'])
+        for x in spec['sets'][0]['states']:                     # a paper of tables alone
+            x['unused'] = True
+        got = self.ask('/api/paper', {'spec': spec})[1]
+        self.assertEqual((len(got['tables']), got['sets'], rest(got['spec'])), (2, [], rest(spec)))
+
+    def test_tables_that_wait_can_be_added(self):
+        self.reaction()
+        self.put('pmf.csv', self.PMF)
+        self.put('e.csv', TablesOfStates.PATH)
+        got = self.ask('/api/paper', {'spec': {'folder': self.dir}})[1]
+        self.assertEqual((got['tables'], sorted(got['idle']), len(got['sets'])), ([], ['e.csv', 'pmf.csv'], 1))
+        got['spec']['sets'][0]['states'][-1]['unused'] = True
+        got = self.ask('/api/paper', {'spec': dict(got['spec'], files=['pmf.csv'])})[1]
+        self.assertEqual(([(t['at'], t['name']) for t in got['tables']], got['idle'], [len(g['states']) for g in got['sets']]), ([(0, 'PMF against CV')], ['e.csv'], [2]))
+        self.assertNotIn('files', got['spec'])
+        got = self.ask('/api/paper', {'spec': dict(got['spec'], files=['e.csv'])})[1]
+        self.assertEqual(([g['at'] for g in got['sets']], len(got['spec']['sets']), got['spec']['sets'][0]['states'][-1]['unused'], len(got['tables']), got['idle']), ([0, 1], 2, True, 1, []))
+
+    def test_tables_from_another_computer(self):
+        def send(batch, *names):
+            for name in names:
+                with open(self.at(name), 'rb') as f:
+                    self.assertEqual(self.ask('/api/upload?batch=%s&name=%s' % (batch, urllib.parse.quote(name)), f.read())[0], 200)
+
+        self.put('pmf.csv', self.PMF)
+        self.put('kin.csv', self.KIN)
+        self.put('book.xlsx', b'PK\x03\x04')
+        gau(self.at('sp.log'), -158.3, '# m062x/def2tzvp', chain(180), nbf=99)
+        send('a', 'pmf.csv')
+        got = self.ask('/api/paper', {'spec': {'uploaded': 'a'}})[1]
+        self.assertEqual((got['name'], got['place'], len(got['tables'])), ('pmf', '', 1))
+        with zipfile.ZipFile(io.BytesIO(self.ask('/api/export', {'kind': 'zip'}, raw=True)[1])) as z:
+            self.assertEqual({n.split('/')[0] for n in z.namelist()}, {'pmf_paper'})
+            self.assertEqual(json.loads(z.read('pmf_paper/paper.json'))['folder'], '.')
+        send('b', 'pmf.csv', 'kin.csv')
+        got = self.ask('/api/paper', {'spec': {'uploaded': 'b'}})[1]
+        self.assertEqual((got['name'], len(got['tables'])), ('tables', 2))
+        send('c', 'pmf.csv', 'sp.log')
+        got = self.ask('/api/paper', {'spec': {'uploaded': 'c'}})[1]
+        self.assertEqual((got['name'], len(got['tables']), got['idle']), ('outputs', 0, ['pmf.csv']))
+        got = self.ask('/api/paper', {'spec': {'uploaded': 'c', 'files': ['pmf.csv']}})[1]             # chosen by name, not with a folder
+        self.assertEqual((got['name'], len(got['tables']), got['idle']), ('outputs', 1, []))
+        send('d', 'pmf.csv', 'book.xlsx')
+        got = self.ask('/api/paper', {'spec': {'uploaded': 'd', 'files': ['pmf.csv', 'book.xlsx']}})[1]
+        self.assertEqual((len(got['tables']), got['left']), (1, [{'file': 'book.xlsx', 'why': 'a workbook: save the sheet as CSV first', 'line': 0}]))
+        send('e', 'book.xlsx')
+        self.assertEqual(self.ask('/api/paper', {'spec': {'uploaded': 'e', 'files': ['book.xlsx']}})[1]['error'], 'book.xlsx is a workbook. Save the sheet as CSV first.')
 
     def test_the_place_of_uploads_is_not_shown(self):
         self.ask('/api/upload?batch=one&name=a.log', b' Entering Gaussian System, Link 0=g16\n')

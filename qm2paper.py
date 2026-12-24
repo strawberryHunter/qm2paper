@@ -1700,6 +1700,20 @@ class Sheet:
         for c in columns:
             c.table = self
 
+    @functools.cached_property
+    def errors(self):
+        """[(column, the one that holds its error)], as the headings say it."""
+        out, have = [], [c for c in self.columns if c.values]
+        for i, c in enumerate(have):
+            of = error_of(c.name)
+            if of is not None and not any(v is not None and v < 0 for v in c.values):
+                out += [(o, c) for o in ([o for o in have[:i] if not any(o is e for _, e in out)][-1:] if not of else [o for o in have if bare(o.name) == of][:1])]
+        return out
+
+    def called(self, column):
+        """What the input calls a column: its heading, or its number if that is empty or comes twice."""
+        return column.head if column.head and sum(c.head == column.head for c in self.columns) == 1 else column.at
+
     def num(self, column, k):
         """The number in a row, with its source."""
         return Num(column.values[k], Src(self.path, self.at[k], self.texts[k][:160]), unit=column.unit)
@@ -2071,14 +2085,8 @@ def plot_of(t, d):
         return hits[0].called(title) if title else hits[0]
 
     numbers_, words_ = [c for c in cols if c.values], [c for c in cols if not c.values]
-    errors, owned = {}, []                                      # by the column that they belong to
-    for i, c in enumerate(numbers_ if 'error' not in d else ()):
-        of = error_of(c.name)
-        if of is not None and not any(v is not None and v < 0 for v in c.values):
-            before = [o for o in numbers_[:i] if not any(o is y for y in owned)][-1:] if not of else [o for o in numbers_ if bare(o.name) == of]
-            if before:
-                errors.setdefault(id(before[0].values), c.values)
-                owned.append(c)
+    given = t.errors if 'error' not in d else []
+    errors, owned = {id(c.values): e.values for c, e in given[::-1]}, [e for _, e in given]
     counts = cols[0].values and cols[0].values in ([float(n) for n in range(a, len(t.at) + a)] for a in (0, 1))
     if d.get('x'):
         x = column(*d['x'][0])
@@ -2186,27 +2194,33 @@ def compared(plots, root):
     return [g[0] if len(g) == 1 else one_figure(g, short_names([relative_path(t.sheets[0].path, root) for t in g]), {}) for g in groups]
 
 
-def table_input(t, root):
-    """The entry of "tables" that gives this figure again."""
-    first, heads = t.parts[0][1], Counter(c.head for c in t.sheets[0].columns)
+def error_column(y):
+    """What the input calls the column with the errors of another, or ''."""
+    return next((y.table.called(c) for c in y.table.columns if c.values and c.values is y.errors), '')
+
+
+def table_input(t, root, whole=False):
+    """The entry of "tables" that gives this figure again. whole: for the window, which wants lists where the order counts."""
+    first = t.parts[0][1]
     sheet = first.sheets[0]
 
     def ref(c):
         own = next(o for o in sheet.columns if o.at == c.at)
-        name = c.head if c.head and heads[c.head] == 1 else c.at
-        return name if own.title == c.title else {c.title: name}
+        return sheet.called(c) if own.title == c.title else {c.title: sheet.called(c)}
 
     out = dict(t.remarks, name=t.name)
     if sheet.typed:
         out['columns'] = {c.head: [v if v is None or v % 1 or abs(v) > 1e15 else int(v) for v in c.values] if c.values else c.cells for c in sheet.columns}
     elif len(t.parts) > 1:
         out['file'] = {name: relative_path(x.sheets[0].path, root) for name, x in t.parts}
+        if whole or any(name.isdigit() for name in out['file']):          # JavaScript sorts such names
+            out['file'] = [{a: x} for a, x in out['file'].items()]
     else:
         out['file'] = relative_path(sheet.path, root)
     out.update(plot=t.kind, x=ref(first.x), y=[ref(y) for y in first.ys])
-    if any(error_of(c.name) is not None or any(c.values is y.errors for y in first.ys) for c in sheet.columns if c.values):
-        found = [next((ref(c) for c in sheet.columns if c.values and c.values is y.errors), '') for y in first.ys]
-        out['error'] = found if any(found) else []
+    found = [error_column(y) for y in first.ys]
+    if whole or any(found) or sheet.errors:
+        out['error'] = found if any(found) or whole else []
     if t.own_axis:
         out['axis'] = t.axis
     return out
@@ -3453,8 +3467,8 @@ def value(k, v, where):
         many = [y for x in (v if isinstance(v, list) and k != 'x' else [v]) for y in (x.items() if isinstance(x, dict) else [('', x)])]
         good = (many or k == 'error') and all(isinstance(x, str) and (x.strip() or k == 'error') or isinstance(x, int) and not isinstance(x, bool) for _, x in many) and (k != 'x' or len(many) == 1)
         return [(a, str(x)) for a, x in many] if good else wrong('the heading of a column or its number' + ', or a list of these' * (k != 'x'))
-    if k == 'file':                                             # "pmf.csv", a list of files, or {"WT": "wt.csv", "H7R": "h7r.csv"}
-        many = list(v.items()) if isinstance(v, dict) else [('', x) for x in (v if isinstance(v, list) else [v])]
+    if k == 'file':                                             # "pmf.csv", {"WT": "wt.csv", "H7R": "h7r.csv"}, or a list of these
+        many = [y for x in (v if isinstance(v, list) else [v]) for y in (x.items() if isinstance(x, dict) else [('', x)])]
         return many if many and all(isinstance(x, str) and x.strip() for _, x in many) else wrong('the name of a file, or an object like {"WT": "wt.csv", "H7R": "h7r.csv"}')
     if k == 'columns':
         good = isinstance(v, dict) and v and all(isinstance(x, list) and all(y is None or isinstance(y, (str, int, float)) for y in x) for x in v.values())
@@ -3737,12 +3751,13 @@ def build(p, reader):
             pools[level], left = group_jobs([j for j in jobs if j.place not in taken], root, wanted=level)
             p.left += left
     pool = [s for v in pools.values() for s in v]
+    known = {os.path.normpath(os.path.join(root, k)): v for k, v in (spec.get('left_out') or {}).items()}
 
     if listed_ or figures_ and spec.get('sets') == []:
         p.sets = [listed_set(g, list(own.values()) + pools.get(g.get('level', ''), []), own, p) for g in listed_]
         now = {g.energy for g in p.sets}                        # that something lacks another energy is no reason
         past = set() if 'auto' in now else {v for k, v in MISSING.items() if k not in now}
-        known = {os.path.normpath(os.path.join(root, k)): v for k, v in (spec.get('left_out') or {}).items() if v not in past}
+        known = {k: v for k, v in known.items() if v not in past}
         used = {j.place for g in p.sets for s in g.basic() for j in s.jobs}
         idle = {j.place for s in pool for j in s.jobs} - used
         p.left = [l for l in p.left if l.file not in idle]
@@ -3769,7 +3784,7 @@ def build(p, reader):
         kind = spec.get('type', '')
         found = states_of(t, '' if kind == 'auto' else kind) if f not in taken | shown and not set(spec) & {'plot', 'x', 'y'} else None
         if f in taken:
-            p.left += [Left('%s#%d' % (f, n), 'not in the list of states', None) for n in t.at if '%s#%d' % (f, n) not in rows]
+            p.left += [Left(x, known.get(x) or 'not in the list of states', None) for x in ('%s#%d' % (f, n) for n in t.at) if x not in rows]
         elif found:
             d, left = set_of(t, *found)
             d = take_rows(dict(d, **{k: spec[k] for k in SET_KEYS if k in spec and k not in ('name', 'states', 'reference')}), spec, p, sheets)
@@ -3823,6 +3838,7 @@ def build(p, reader):
     p.sets = [g for g in p.sets if g.states]
     if bad and not p.sets and not p.tables and not p.left and (named or len(p.files) == 1):
         raise InputError(next(iter(bad.values())))
+    p.left += [Left(f, re.sub('^(is|holds) ', '', why[len(os.path.basename(f)) + 1:].rstrip('.').replace('. Save', ': save')), None) for f, why in bad.items() if f in named]
     if not p.sets and not p.tables and not p.left:
         raise InputError('%s in %s is %s output of Gaussian, ORCA, NWChem, Psi4, QUICK or xTB%s.' % (
             ('The one file', root, 'not an', ', and no table') if len(p.files) == 1 else ('None of the %d files' % len(p.files), root, 'an', ' or a table')))
@@ -5618,13 +5634,18 @@ def run(source, **options):
     return p
 
 
+def the_table(p):
+    """The name of the one table that a paper is made of, or ''."""
+    return re.sub(r'(?i)(\.(csv|tsv|xvg|dat|txt|out|gz))+$', '', os.path.basename(p.files[0])) if len(p.files) == 1 and not p.used else ''
+
+
 def output_folder(p):
     if p.spec.get('output'):
         return os.path.abspath(os.path.join(p.base, p.spec['output']))
     if not isinstance(p.source, dict) and p.text and is_own_output(p.base):
         return p.base                                           # an edited paper.json goes back to where it came from
     stem = os.path.splitext(os.path.basename(p.source))[0] if p.text else ''
-    alone = len(p.files) == 1 and 'folder' not in p.spec and not p.used and re.sub(r'(?i)(\.(csv|tsv|xvg|dat|txt|out|gz))+$', '', os.path.basename(p.files[0]))          # a table
+    alone = '' if 'folder' in p.spec else the_table(p)
     name = stem if stem not in ('', 'input', 'paper') else alone or os.path.basename(p.root) if p.files else ''
     return os.path.abspath(name + '_paper' if name else 'paper')
 
@@ -5777,7 +5798,7 @@ def as_input(p, place, sums='', whole=False):
         body[k] = spec.get(k) or (small(auto_title(p)) if k == 'title' else '')
     if p.files:
         body['folder'] = place
-    if p.sets or p.left or not p.tables:
+    if p.sets or p.left or whole or not p.tables:
         body['sets'] = []
     for g in p.sets:
         x = dict(g.remarks, name=g.name, type=g.type, energy=g.energy, unit=g.unit)
@@ -5814,7 +5835,7 @@ def as_input(p, place, sums='', whole=False):
             x['states'].append(y)
         body['sets'].append(x)
     if p.tables:
-        body['tables'] = [table_input(t, p.root) for t in p.tables]
+        body['tables'] = [table_input(t, p.root, whole) for t in p.tables]
     if spec.get('exclude'):
         body['exclude'] = spec['exclude']
     if spec.get('formats'):
@@ -6181,11 +6202,11 @@ def docx(d, pictures=()):
 
 # ---------------------------------------------------------------- the browser interface: a server for one person on this computer
 
-LOOKS_LIKE_OUTPUT = re.compile(r'(?i)\.(log|out|output|txt|dat)(\.gz)?$')
+LOOKS_LIKE_OUTPUT = re.compile(r'(?i)\.(log|out|output|txt|dat|csv|tsv|xvg)(\.gz)?$')
 
 
 def look(path):
-    """What is in a folder: subfolders with the number of outputs in them, and inputs written earlier."""
+    """What is in a folder: subfolders with the number of outputs and tables in them, tables, and inputs written earlier."""
     given = path or '.'
     for path in (given, re.sub(r'''^\s*(["']?)(.*?)\1\s*$''', r'\2', given)):     # as it is, or without the quotes of a copied path
         path = os.path.abspath(os.path.expanduser(path))
@@ -6226,7 +6247,8 @@ def look(path):
             'folders': [{'name': d, 'path': d, 'outputs': None} for d in drives] +
                        [{'name': e.name, 'path': e.path, 'outputs': outputs(e.path) if time.monotonic() < end else None}
                          for e in entries if e.name[0] != '.' and is_('dir', e)],
-            'inputs': [{'name': e.name, 'path': e.path} for e in entries if e.name.endswith('.json') and is_('file', e)][:20]}
+            **{k: [{'name': e.name, 'path': e.path} for e in entries if end_.search(e.name) and e.name[0] != '.' and is_('file', e)][:30]
+               for k, end_ in (('inputs', re.compile(r'\.json$')), ('tables', TABLE))}}
 
 
 BY_HAND, PLACE = 'left out by hand', '//place in the window'
@@ -6239,8 +6261,9 @@ def unused(g):
 
 
 def without_unused(spec):
-    """An input of the window without the states that were left out there."""
+    """An input of the window without the states and tables that were left out there."""
     sets, files = [], {}
+    tables = [dict(t, **{PLACE: k}) for k, t in enumerate(spec.get('tables') or []) if t.get('unused') is not True]
     for k, g in enumerate(spec['sets']):
         out = unused(g)
         states = [x for x in g['states'] if x not in out]
@@ -6249,19 +6272,23 @@ def without_unused(spec):
             sets.append(dict(g, states=states, **{PLACE: k}))
             if g.get('reference') in {x['label'] for x in out} - {x['label'] for x in states}:
                 del sets[-1]['reference']
-    if not sets:
-        raise InputError('Every state was left out.')
-    return dict(spec, sets=sets, left_out=dict(spec.get('left_out') or {}, **files))
+    if not sets and not tables:
+        raise InputError('Everything was left out.')
+    return dict(spec, sets=sets, left_out=dict(spec.get('left_out') or {}, **files), **{'tables': tables} if tables or 'tables' in spec else {})
 
 
-def with_unused(spec, before, places):
-    """The input that was worked out, with everything that was in it before. places: which set of before each one is."""
-    sets = before['sets'][:]
-    for k, g in zip(places, spec['sets']):
-        new = {x['label']: x for x in g['states']}
-        g['states'] = [x if x in unused(sets[k]) else new[x['label']] for x in sets[k]['states']]
-        sets[k] = g if 'reference' in g or 'reference' not in sets[k] else dict(g, reference=sets[k]['reference'])
-    return dict(spec, sets=sets)
+def with_unused(spec, before, sets_at, tables_at):
+    """The input that was worked out, with everything that was in it before. sets_at, tables_at: the places of its sets and tables there, or behind."""
+    sets, tables = before['sets'][:], list(before.get('tables') or ())
+    for k, g in zip(sets_at, spec['sets']):
+        if k < len(sets):
+            new = {x['label']: x for x in g['states']}
+            g['states'] = [x if x in unused(sets[k]) else new[x['label']] for x in sets[k]['states']]
+            g = g if 'reference' in g or 'reference' not in sets[k] else dict(g, reference=sets[k]['reference'])
+        sets[k:k + 1] = [g]
+    for k, t in zip(tables_at, spec.get('tables', ())):
+        tables[k:k + 1] = [t]
+    return dict(spec, sets=sets, **{'tables': tables} if tables else {})
 
 
 def choices(g):
@@ -6284,7 +6311,17 @@ def view(p):
             'frequencies': any(s.freqs for s in g.basic()), 'quasi_harmonic': g.quasi_harmonic, 'standard_state': g.standard_state, 'checks': g.checks,
             'states': [{'label': s.label, 'value': show(s.dE if s.dE is not None else s.value, k), 'share': '' if s.share is None else percent(s.share), 'parts': [x.label for x in s.parts],
                         'files': list(dict.fromkeys(place_of(Src(j.place, 0, ''), p) for x in s.parts or [s] for j in x.jobs))} for s in g.states]})
-    return {'sets': sets, 'left': [{'file': place_of(Src(l.file, 0, ''), p), 'why': l.why, 'line': l.src.line if l.src else 0} for l in p.left], 'used': p.used,
+    tables = []
+    for t in p.tables:
+        first, many = t.parts[0][1], len(t.parts) > 1
+        sheet, drawn, error = first.sheets[0], [y for y in t.ys if y.rows], {id(c): sheet_.called(e) for sheet_ in t.sheets for c, e in sheet_.errors[::-1]}
+        shared = t.kind in ('line', 'points') and len(drawn) > 1 and len(panels_of(drawn)) == 1
+        tables.append({
+            'name': t.name, 'kind': t.kind, 'several': many, 'x': sheet.called(first.x), 'xname': t.x.title, 'axis': t.axis or shared_words(drawn) if shared else None, 'checks': t.checks,
+            'curves': [{'label': name if many else y.title, 'ref': sheet.called(y), 'error': error_column(y), 'files': [place_of(Src(x.sheets[0].path, 0, ''), p)]}
+                       for name, x in t.parts for y in (x.ys[:1] if many else x.ys)],
+            'columns': [{'ref': sheet.called(c), 'title': c.title, 'numbers': bool(c.values), 'error': error.get(id(c), '')} for c in sheet.columns]})
+    return {'sets': sets, 'tables': tables, 'idle': [relative_path(f, p.root) for f in p.idle], 'left': [{'file': place_of(Src(l.file, 0, ''), p), 'why': l.why, 'line': l.src.line if l.src else 0} for l in p.left], 'used': p.used,
             'files': len(p.files)}
 
 
@@ -6464,7 +6501,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise InputError('No output of a program that qm2paper knows was found in there.')
             single = len(inside) == 1 and os.path.isdir(os.path.join(folder, inside[0]))
             spec['folder'] = os.path.join(folder, inside[0]) if single else folder
-        before = spec if isinstance(spec.get('sets'), list) and any(map(unused, spec['sets'])) else None
+        before = spec if isinstance(spec.get('sets'), list) and (any(map(unused, spec['sets'])) or any(t.get('unused') is True for t in spec.get('tables') or ())) else None
         if before:
             spec = without_unused(spec)
         try:
@@ -6473,17 +6510,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self.server.private(spec.get('folder')):
                 e.args = str(e).replace(spec['folder'], os.path.basename(spec['folder'])),
             raise
-        places = [g.remarks.pop(PLACE, k) for k, g in enumerate(p.sets)]
+        behind = [itertools.count(len(before[k]) if before and before.get(k) else 0) for k in ('sets', 'tables')]            # the places of what was added
+        places = [[x.remarks.pop(PLACE) if PLACE in x.remarks else next(n) for x in given] for n, given in zip(behind, (p.sets, p.tables))]
         d = compose(p)
         tab.project, tab.doc, tab.n = p, d, next(self.server.papers)
         tab.name = os.path.basename(p.root) if p.files else 'numbers'
+        if self.server.private(p.root) and not p.used:          # tables that came without a folder
+            tab.name = the_table(p) or ('tables' if tab.name == 'outputs' else tab.name)
         shown, spec = view(p), json.loads(as_input(p, p.root, whole=True))
-        for g, k in zip(shown['sets'], places):
-            g['at'] = k
+        for given, at in zip((shown['sets'], shown['tables']), places):
+            for x, k in zip(given, at):
+                x['at'] = k
         if before:
             files = {file_of(f) for g in before['sets'] for x in unused(g) for f in x.get('files', ())}
             shown['left'] = [x for x, l in zip(shown['left'], p.left) if l.why != BY_HAND or relative_path(file_of(l.file), p.root) not in files]
-            spec = with_unused(spec, before, places)
+            spec = with_unused(spec, before, *places)
+            out = [t.get('file') for t in spec.get('tables', ()) if t.get('unused') is True]
+            out = {f for x in out for y in (x if isinstance(x, list) else [x]) for f in (y.values() if isinstance(y, dict) else [y])}
+            shown['idle'] = [f for f in shown['idle'] if f not in out]
         return dict(shown, n=tab.n, page=d.html(), name=tab.name, place='' if self.server.private(p.root) or not p.files else p.root, pdf=bool(browser()), spec=spec)
 
     def export(self, name, tab, data):
@@ -6500,7 +6544,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with scratch(self.server.folder) as tmp:
             folder = os.path.join(tmp, tab.name + '_paper')
             p.notes = []
-            out = write(p, tab.doc, folder, FORMATS if kind == 'zip' else [kind], pictures, tab.name if self.server.private(p.root) else p.root)
+            alone = os.path.basename(p.root) == 'outputs'       # files that came without a folder
+            out = write(p, tab.doc, folder, FORMATS if kind == 'zip' else [kind], pictures, ('.' if alone and not p.used else tab.name) if self.server.private(p.root) else p.root)
             if hidden and not browser():
                 p.notes.append('No PNG figures, because this browser does not let the page read what it draws. Word shows the figures all the same, other programs may not.')
             if kind not in out and kind != 'zip':
