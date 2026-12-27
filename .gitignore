@@ -1,6 +1,7 @@
 __pycache__/
 *_paper/
 !examples/diels-alder_paper/
+!examples/tables_paper/
 build/
 dist/
 *.egg-info/

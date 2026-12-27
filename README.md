@@ -4,7 +4,7 @@ Give it a folder of quantum chemistry outputs and get a paper back: energy profi
 
 ![QM2Paper in the browser](docs/window.png)
 
-[This paper](examples/diels-alder_paper/paper.pdf) was made from the four outputs in [`examples/diels-alder`](examples/diels-alder). The other files that come with it, such as the Word version and the figures, are in [`examples/diels-alder_paper`](examples/diels-alder_paper).
+[This paper](examples/diels-alder_paper/paper.pdf) was made from four output files. [The example below](#an-example-from-outputs-to-pdf) shows how.
 
 It reads **Gaussian** (98 to 16), **ORCA** (2.6 to 6.1), **NWChem** (6 and 7), **Psi4** (1.0 and newer), **QUICK** and **xTB** (6) and writes **PDF, Word and HTML**, the figures as SVG and PNG, the numbers as CSV, the structures as XYZ, and its own input as JSON. It is a single file that needs Python 3.8 or newer and nothing else. Your files stay on your computer.
 
@@ -19,6 +19,51 @@ pip install https://github.com/strawberryHunter/qm2paper/archive/refs/heads/main
 ```
 
 The PDF and the PNG figures are drawn by Chrome, Edge or Chromium. Without one of them everything else is still written, and `paper.html` can be printed to a PDF from any browser (Safari prints one column instead of two).
+
+## An example from outputs to PDF
+
+[`examples/diels-alder`](examples/diels-alder) holds the outputs of four NWChem jobs: butadiene, ethylene, the transition state and cyclohexene. [Download the repository](https://github.com/strawberryHunter/qm2paper/archive/refs/heads/main.zip), unpack it, open a terminal in its folder and run
+
+```bash
+python3 qm2paper.py examples/diels-alder
+```
+
+It prints what it read and what you should look at:
+
+```text
+diels-alder: three states, ΔG in kcal/mol at B3LYP-D3(BJ)/6-31G(d), 298.15 K
+  butadiene + ethylene      0.00
+  TS                       29.96
+  cyclohexene             -29.85
+
+To check
+  - The names do not say which side is the reactant. butadiene + ethylene was taken because it is higher in energy.
+  - The number of molecules changes along the reaction. Gibbs energies refer to 1 atm.
+
+Written to diels-alder_paper: paper.docx, paper.html, paper.json, paper.pdf, figures, numbers.csv, structures.xyz
+```
+
+This is the first page of `paper.pdf`. The second one is the supporting information, with the file and line of every energy.
+
+<img src="docs/example.png" width="600" alt="First page of the paper made from the four outputs">
+
+Both examples can be looked at here without running anything:
+
+| Input | Command | Result |
+|---|---|---|
+| [four NWChem outputs](examples/diels-alder) | `python3 qm2paper.py examples/diels-alder` | [PDF](examples/diels-alder_paper/paper.pdf), [all files](examples/diels-alder_paper) |
+| [four CSV files](examples/tables) with made-up numbers | `python3 qm2paper.py examples/tables` | [PDF](examples/tables_paper/paper.pdf), [all files](examples/tables_paper) |
+
+For your own calculation, put its outputs in a folder and give the name of that folder instead.
+
+### Put your PDF on GitHub
+
+1. On GitHub, open your repository, or make one with **New repository**.
+2. Choose **Add file**, then **Upload files**, and drag the result folder, such as `my_reaction_paper`, onto the page.
+3. Press **Commit changes**. GitHub shows `paper.pdf` in the browser when you click on it.
+4. To link to it from your README, write `[Paper](my_reaction_paper/paper.pdf)`.
+
+In a public repository everyone can read these files. They contain the names of your output files, the energies and the coordinates, so use a private one for unpublished work.
 
 ## Use
 
@@ -216,9 +261,29 @@ pip install https://github.com/strawberryHunter/qm2paper/archive/refs/heads/main
 | `qm2paper pmf.csv` | CSV나 엑셀 파일도 됩니다. CV에 따른 PMF, 실험값 표 등 |
 | `qm2paper input.json` | 이름, 순서, 제목을 JSON으로 정합니다. |
 
+### 예제: 계산 파일에서 PDF까지
+
+[`examples/diels-alder`](examples/diels-alder)에 NWChem 계산 파일 네 개(butadiene, ethylene, 전이 상태, cyclohexene)가 있습니다. [저장소를 내려받아](https://github.com/strawberryHunter/qm2paper/archive/refs/heads/main.zip) 압축을 풀고, 그 폴더에서 터미널을 열어 실행합니다.
+
+```bash
+python3 qm2paper.py examples/diels-alder
+```
+
+`diels-alder_paper` 폴더가 생기고 그 안에 [`paper.pdf`](examples/diels-alder_paper/paper.pdf), Word 파일, 그림이 들어갑니다. 연습용으로 지어낸 숫자가 든 [CSV 네 개로 만든 PDF](examples/tables_paper/paper.pdf)도 있습니다. 내 계산은 폴더 이름만 바꿔 넣으면 됩니다.
+
+만든 PDF를 GitHub에 올리는 방법:
+
+1. GitHub에서 내 저장소를 엽니다. 없으면 **New repository**로 만듭니다.
+2. **Add file**, **Upload files**를 차례로 누르고 결과 폴더를 끌어다 놓습니다.
+3. **Commit changes**를 누릅니다. `paper.pdf`를 누르면 브라우저에서 바로 보입니다.
+4. README에 `[논문](my_reaction_paper/paper.pdf)`처럼 적으면 링크가 됩니다.
+
+공개 저장소에 올린 파일은 누구나 볼 수 있습니다. 에너지와 좌표, 계산 파일 이름이 들어 있으니 발표 전 자료는 비공개 저장소에 올리세요.
+
+### 그 밖에
+
 설치하지 않고 [`qm2paper.py`](qm2paper.py)만 받아 `python3 qm2paper.py`(Windows는 `py qm2paper.py`)로 실행해도 똑같습니다.
 
-- 결과 예시: [PDF](examples/diels-alder_paper/paper.pdf), [Word와 그림까지 전체](examples/diels-alder_paper)
 - CSV와 엑셀: CV 하나에 따른 PMF는 곡선으로, CV 두 개에 따른 PMF는 색 지도로 그리고 최소점과 그 사이의 가장 낮은 고개를 찾습니다. 변이체별 값 같은 표는 오차와 함께 그립니다. 엑셀에서 복사한 칸을 브라우저 화면에 바로 붙여넣어도 됩니다. 예시는 [examples/tables](examples/tables)에 있습니다.
 - Python 3.8 이상이 있어야 합니다. PDF와 PNG 그림은 Chrome, Edge, Chromium 중 하나가 있을 때 나옵니다. 없으면 나머지만 만들어지고, `paper.html`을 브라우저에서 인쇄하면 PDF가 됩니다.
 - 계산 파일 없이 숫자만 있어도 됩니다: `{"energy": "G", "states": {"R": 0, "TS": 17.4, "P": -6.1}}`

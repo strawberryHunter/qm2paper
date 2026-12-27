@@ -1,0 +1,42 @@
+{
+  "made by": "qm2paper 1.1.0 20cf848e2d12",
+  "title": "PMF against CV; PMF over d(C–H) and d(O–H); kcat and Km by variant",
+  "authors": "",
+  "affiliation": "",
+  "abstract": "",
+  "introduction": "",
+  "methods": "",
+  "discussion": "",
+  "conclusion": "",
+  "acknowledgments": "",
+  "folder": "../tables",
+  "tables": [
+    {
+      "name": "PMF against CV",
+      "file": {
+        "mutant": "pmf_mutant.csv",
+        "wild type": "pmf_wild_type.csv"
+      },
+      "plot": "line",
+      "x": "CV (Å)",
+      "y": ["PMF (kcal/mol)"],
+      "error": ["SE"]
+    },
+    {
+      "name": "PMF over d(C–H) and d(O–H)",
+      "file": "surface.csv",
+      "plot": "map",
+      "x": ["d(C–H) (Å)", "d(O–H) (Å)"],
+      "y": ["PMF (kcal/mol)"]
+    },
+    {
+      "name": "kcat and Km by variant",
+      "file": "variants.csv",
+      "plot": "bars",
+      "x": "Variant",
+      "y": ["kcat (s-1)", "Km (mM)"],
+      "error": [3, 5]
+    }
+  ],
+  "// files as written": "24428351 46c30a1c 521cce4a 85f93f24 97fa1d73 c01fc4d4 cfde2c1d e105d046 e5282e87 fb641f73 fd58f013"
+}
