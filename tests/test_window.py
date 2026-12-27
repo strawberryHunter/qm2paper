@@ -928,12 +928,12 @@ class Clicks:
         self.becomes(self.figures, ['PMF over CV1 and CV2'])
 
     def test_two_maps_with_one_scale(self):
-        for name, more in (('wt', 0), ('h7r', 3)):
+        for name, more in (('wt', 0), ('k45a', 3)):
             self.write(name + '.csv', base.Maps.surface(self, lambda x, y: base.Maps.WELLS(x, y) + more * x, base.Maps.X, base.Maps.Y))
         page = self.start('--gui', self.dir)
-        self.becomes(self.names, ['h7r', 'wt'])
-        page.locator('.row input').first.fill('H7R')
-        self.says('For H7R, the lowest minimum, A, lies at')
+        self.becomes(self.names, ['k45a', 'wt'])
+        page.locator('.row input').first.fill('K45A')
+        self.says('For K45A, the lowest minimum, A, lies at')
         page.fill('[data-key=axis0]', 'Free energy (kcal/mol)')
         self.drawn('Free energy (kcal/mol)')
         self.picture('maps')
@@ -960,13 +960,13 @@ class Clicks:
         self.assertEqual(page.eval_on_selector_all('[data-key=add0] option', 'all => all.map(x => x.textContent)'), ['Choose', 'kcat err', 'Km (mM)'])
 
     def test_curves_of_several_files(self):
-        for name, top in (('WT', '18.0'), ('H7R', '21.5')):
+        for name, top in (('WT', '18.0'), ('K45A', '21.5')):
             self.write('pmf_%s.csv' % name, self.PMF.replace('18.0', top))
         page = self.start('--gui', self.dir)
         self.becomes(self.figures, ['PMF against CV'])
-        self.becomes(self.names, ['H7R', 'WT'])
+        self.becomes(self.names, ['K45A', 'WT'])
         page.locator('.row input').first.press('Alt+ArrowDown')
-        self.becomes(self.names, ['WT', 'H7R'])
+        self.becomes(self.names, ['WT', 'K45A'])
         self.says('For WT, the maximum at 2 Å lies 18.0 kcal/mol')
         page.locator('.row input').first.fill('wild type')
         self.drawn('wild type')
@@ -975,9 +975,9 @@ class Clicks:
         self.drawn('Free energy (kcal/mol)')
         self.picture('several')
         self.leave_out(1, ['PMF (kcal/mol)'])
-        self.assertEqual(page.locator('.item').all_inner_texts(), ['pmf_H7R.csv\nAdd\na table'])
-        page.select_option('[data-key=add0]', label='pmf_H7R.csv')
-        self.becomes(self.names, ['WT', 'H7R'])
+        self.assertEqual(page.locator('.item').all_inner_texts(), ['pmf_K45A.csv\nAdd\na table'])
+        page.select_option('[data-key=add0]', label='pmf_K45A.csv')
+        self.becomes(self.names, ['WT', 'K45A'])
         self.becomes(lambda: page.locator('.item').count(), 0)
 
     def test_tables_that_wait_next_to_outputs(self):

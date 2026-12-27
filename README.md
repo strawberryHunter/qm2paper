@@ -149,9 +149,9 @@ Figures from tables, next to the outputs of a folder or alone:
   "title": "Free energy along the proton transfer",
   "methods": "Umbrella sampling with 41 windows was used.",
   "tables": [
-    {"name": "Wild type and mutant", "file": {"Wild type": "wt.csv", "H7R": "h7r.csv"}, "axis": "PMF"},
+    {"name": "Wild type and mutant", "file": {"Wild type": "wt.csv", "K45A": "k45a.csv"}, "axis": "PMF"},
     {"name": "Free energy surface", "file": "fes.dat", "plot": "map", "x": ["d1", "d2"], "y": {"Free energy (kJ/mol)": "file.free"}},
-    {"name": "Rates", "columns": {"Variant": ["WT", "H7R"], "kcat (s-1)": [12.3, 0.4], "error": [0.8, 0.1]}}
+    {"name": "Rates", "columns": {"Variant": ["WT", "K45A"], "kcat (s-1)": [12.3, 0.4], "error": [0.8, 0.1]}}
   ]
 }
 ```
@@ -210,7 +210,7 @@ A table is an object with a `file` or `columns` and, if you want something else 
 
 | Key | Value |
 |---|---|
-| `file` | a CSV or Excel file, or `pmf.txt#20` for the table in it that line 20 belongs to. Several share a figure: `["wt.csv", "h7r.csv"]`, or with names `{"WT": "wt.csv", "H7R": "h7r.csv"}` |
+| `file` | a CSV or Excel file, or `pmf.txt#20` for the table in it that line 20 belongs to. Several share a figure: `["wt.csv", "k45a.csv"]`, or with names `{"WT": "wt.csv", "K45A": "k45a.csv"}` |
 | `columns` | the numbers themselves: `{"CV (Å)": [1, 2, 3], "PMF (kcal/mol)": [0, 18, -2]}`. From Python these may be arrays |
 | `plot` | `line`, `points`, `map`, `bars` (a row for every name) or `none` (the table alone) |
 | `x`, `y`, `error` | columns by their heading or number. `y` and `error` may be lists, `x` is a list of two for a map. `{"ξ (Å)": "CV"}` gives a column another name |

@@ -2319,7 +2319,7 @@ def states_of(t, asked=''):
     by_name = re.fullmatch(STATE_NAMES, first.name)
     places = [find_place(x) for x in first.cells if x and by_name]
     kinds = {x.kind for x in places}
-    path = by_name and len(places) <= 200 and ('ts' in kinds or kinds >= {'start', 'end'}) and all((x.number or 0) < 30 for x in places)          # R220 and P45 are residues
+    path = by_name and len(places) <= 200 and ('ts' in kinds or kinds >= {'start', 'end'}) and all((x.number or 0) < 30 for x in places)          # R150 and P45 are residues
     return ([x or 'line %d' % n for x, n in zip(first.cells, t.at)], energies, asked or alike) if asked or alike or path else None
 
 
@@ -2602,7 +2602,7 @@ def typed_table(d, p, n):
 
 
 def short_names(paths):
-    """What tells files apart: 'WT' and 'H7R' for pmf_WT.csv and pmf_H7R.csv."""
+    """What tells files apart: 'WT' and 'K45A' for pmf_WT.csv and pmf_K45A.csv."""
     parts = [[y for y in re.split(r'[\s_\-/\\]+', END.sub('', x)) if y] or [x] for x in paths]
     for cut_, end in ((slice(1, None), 0), (slice(0, -1), -1)):
         while len(parts) > 1 and all(len(x) > 1 for x in parts) and len({x[end] for x in parts}) == 1:
@@ -3975,9 +3975,9 @@ def value(k, v, where):
         many = [y for x in (v if isinstance(v, list) else [v]) for y in (x.items() if isinstance(x, dict) else [('', x)])]
         good = (many or k == 'error') and all(isinstance(x, str) and (x.strip() or k == 'error') or isinstance(x, int) and not isinstance(x, bool) for _, x in many) and (k != 'x' or len(many) < 3)
         return many if good else wrong('the heading of a column or its number' + (', or a list of two for a map' if k == 'x' else ', or a list of these'))
-    if k == 'file':                                             # "pmf.csv", {"WT": "wt.csv", "H7R": "h7r.csv"}, or a list of these
+    if k == 'file':                                             # "pmf.csv", {"WT": "wt.csv", "K45A": "k45a.csv"}, or a list of these
         many = [y for x in (v if isinstance(v, list) else [v]) for y in (x.items() if isinstance(x, dict) else [('', x)])]
-        return many if many and all(isinstance(x, str) and x.strip() for _, x in many) else wrong('the name of a file, or an object like {"WT": "wt.csv", "H7R": "h7r.csv"}')
+        return many if many and all(isinstance(x, str) and x.strip() for _, x in many) else wrong('the name of a file, or an object like {"WT": "wt.csv", "K45A": "k45a.csv"}')
     if k == 'columns':
         good = isinstance(v, dict) and v and all(isinstance(x, list) and all(y is None or isinstance(y, (str, int, float)) for y in x) for x in v.values())
         return v if good else wrong('an object like {"CV (Å)": [1.0, 1.5], "PMF (kcal/mol)": [0.0, 3.2]}')
@@ -4905,7 +4905,7 @@ ITEM = re.compile(r'(?i)(window|run|replica|rep|chain|trial|set|sample|model|sta
 
 
 def shared_words(ys):
-    """What curves with one axis have in common: 'PMF' for 'PMF WT' and 'PMF H7R'."""
+    """What curves with one axis have in common: 'PMF' for 'PMF WT' and 'PMF K45A'."""
     split_ = [y.name.split() for y in ys]
     front = [w[0] for w in itertools.takewhile(lambda w: len(set(w)) == 1, zip(*split_))]
     back = [w[0] for w in itertools.takewhile(lambda w: len(set(w)) == 1, zip(*[x[::-1] for x in split_]))][::-1]
@@ -5886,7 +5886,7 @@ def one_unit(ys):
 
 
 def of_what(t, ys):
-    """'PMF for WT and H7R' if the curves have a quantity in common, else 'WT and H7R'"""
+    """'PMF for WT and K45A' if the curves have a quantity in common, else 'WT and K45A'"""
     return (in_text(t.axis) + ' for ' if t.axis and len(t.ys) > 1 else '') + listed([y.word for y in ys])
 
 
