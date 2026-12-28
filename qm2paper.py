@@ -1637,8 +1637,8 @@ SOMETIMES = {'A': r'(?i)dist|length|rms|radius|coord|bond|separation|extension|d
 
 COUNTED = r'(?i)(res(idues?|id|i)?|frames?|steps?|cycles?|iterations?|index|number|no|entry|atoms?|windows?|images?)\b\W*(\w+)?$'          # these are whole numbers
 COMMON = set('absolute absorbance abundance acid activation activity additive angle apo area atom average barrier base binding bond bound calculated catalyst chain change charge closed collective compound computed concentration conformer '
-             'constant contact control conversion coordinate count coverage current density depth deviation difference dihedral dipole distance dose efficiency electronic energy enthalpy entropy entry enzyme error experiment experimental fraction frame free frequency height holo '
-             'index intensity interaction inverse isomer length ligand mass loading maximum mean measured median method minimum model molecule moment mutant name native number occupancy open parameter percentage point population position potential '
+             'constant contact control conversion coordinate count coverage current density depth deviation difference dihedral dipole distance dose efficiency electronic energy enthalpy entropy entry enzyme error experiment experimental final first fraction frame free frequency height holo '
+             'index intensity interaction initial inverse isomer last length ligand mass loading maximum mean measured median method minimum model molecule moment mutant name native number occupancy open parameter percentage point population position potential '
              'predicted pressure probability product property protein radius rate ratio reactant reaction relative replica residual residue response root run sample score selectivity signal simulation size solvation solvent species square state '
              'step structure substrate strain stress surface system temperature thickness time torsion total transition type unbound uptake value variable variant velocity viability viscosity voltage volume water wavelength weight width wild window yield'.split())
 

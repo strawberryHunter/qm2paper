@@ -3715,7 +3715,7 @@ class TablesOfValues(WithTables):
     def test_names_in_sentences(self):
         """A heading begins with a capital letter, a word in a sentence does not, unless it is a name."""
         for name, word in (('Free energy', 'free energy'), ('Binding Energies', 'binding energies'), ('Gibbs energy', 'Gibbs energy'), ('PMF', 'PMF'), ('RMSD of Residue 12', 'RMSD of residue 12'), ('kcat', 'kcat'), ('Arg150', 'Arg150'), ('ΔG', 'ΔG'),
-                           ('Time', 'time'), ('CV', 'CV'), ('Km', 'Km'), ('Hammett constant', 'Hammett constant'), ('T', 'T'), ('결합 에너지', '결합 에너지')):
+                           ('Time', 'time'), ('CV', 'CV'), ('Km', 'Km'), ('Hammett constant', 'Hammett constant'), ('First-round barrier', 'first-round barrier'), ('Final Energy', 'final energy'), ('T', 'T'), ('결합 에너지', '결합 에너지')):
             self.assertEqual(qp.in_text(name), word)
         d, words, tables = self.paper('Distance (Å),Free Energy (kcal/mol)\n1,0\n2,18\n3,-2\n')
         self.assertEqual(d.p.tables[0].name, 'Free Energy against distance')
