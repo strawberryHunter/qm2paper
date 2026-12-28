@@ -59,7 +59,7 @@ from collections import Counter, namedtuple
 from html.parser import HTMLParser
 from xml.etree import ElementTree
 
-__version__ = '1.1.0'
+__version__ = '1.2.0'
 
 EH_KCAL = 627.5094740631          # CODATA 2018
 EH_KJ = 2625.4996394799
@@ -6262,7 +6262,7 @@ padding:9px 12px;font:12px/1.45 Arial,Helvetica,sans-serif;text-align:left}
 @media screen{a[data-k]{cursor:pointer;border-bottom:1px dotted #8ab4e6}tspan[data-k]{cursor:pointer}a[data-k]:hover,tspan[data-k]:hover{color:#1757ac;fill:#1757ac}
 ol a:hover{text-decoration:underline}}
 @media screen and (max-width:760px){main{margin:16px;max-width:none}.cols,.xyz{column-count:1}.tab{overflow-x:auto}}
-@media print{#from{display:none}}
+@media print{#from{display:none}main{padding-right:1px}} /* Chrome lays a page of 680.3 px out with 681 and cuts off the rest */
 /* a heading takes the next lines along: Safari and Firefox do not know "break-after: avoid" */
 @supports (-webkit-nbsp-mode:space) or (-moz-appearance:none){h2,h3,.cap{break-inside:avoid}h2:after,h3:after{content:"";display:block;height:32pt;margin-bottom:-32pt}
 @media print{.cap:after{content:"";display:block;height:32pt;margin-bottom:-32pt}}}
@@ -7438,7 +7438,8 @@ WINDOW = r'''<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>QM2Paper</title>
 <style>
 :root{--stage:#ececed;--card:#fff;--raised:#f4f4f5;--line:rgba(23,23,23,.1);--ink:#171717;--second:#525252;--muted:#6e6e73;--accent:#1d62b3;--wrong:#b42318;
---ease:cubic-bezier(.22,1,.36,1);--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;color-scheme:light}
+--ease:cubic-bezier(.22,1,.36,1);--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;color-scheme:light;
+--down:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' fill='none' stroke='%236e6e73' stroke-width='1.5'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E")}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 html,body{height:100%}
@@ -7466,8 +7467,17 @@ label{display:block;margin-top:12px;color:var(--second);font-size:12px;line-heig
 label:first-child{margin-top:0}
 input[type=text],textarea{display:block;width:100%;height:36px;margin-top:4px;padding:0 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);font-size:14px;line-height:20px}
 textarea{height:56px;padding:7px 12px;resize:vertical}
-select{height:32px;width:100%;margin-top:4px;padding:0 28px 0 10px;border:1px solid var(--line);border-radius:8px;color:var(--ink);font-size:13px;appearance:none;
-background:var(--card) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' fill='none' stroke='%236e6e73' stroke-width='1.5'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E") no-repeat right 8px center;overflow:hidden;text-overflow:ellipsis}
+select{height:32px;width:100%;margin-top:4px;padding:0 28px 0 10px;border:1px solid var(--line);border-radius:8px;color:var(--ink);font-size:13px;appearance:none;background:var(--card) var(--down) no-repeat right 8px center;overflow:hidden;text-overflow:ellipsis}
+details{margin-top:12px}
+summary{display:flex;align-items:center;gap:8px;height:32px;margin:0 -8px;padding:0 8px;border-radius:8px;font-weight:500;cursor:pointer;list-style:none}
+summary::-webkit-details-marker{display:none}
+summary:hover{background:var(--raised)}
+summary:after{content:"";width:16px;height:16px;margin:0 8px 0 auto;background:var(--down)}
+details[open] summary:after{transform:scaleY(-1)}
+summary span{color:var(--muted);font-size:12px;font-weight:400}
+details p{margin:4px 0 12px;color:var(--muted);font-size:12px;line-height:16px}
+details textarea{height:120px;font-size:13px;line-height:18px}
+@supports (field-sizing:content){textarea,details textarea{field-sizing:content;height:auto;min-height:56px;max-height:70vh}} /* as high as the text */
 .pair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0 8px;margin-top:12px}
 .pair label{margin-top:0}
 .pair input[type=text]{height:32px;padding:0 10px;font-size:13px}
@@ -7641,7 +7651,10 @@ async function flush(){clearTimeout(timer);while(sending)await sleep(50);if(edit
 const NAMES={G:'Gibbs energy',H:'Enthalpy',E0:'E + ZPE',E:'Electronic energy'},TYPES={reaction:'Reaction',conformers:'Conformers',isomers:'Isomers',molecules:'Molecules'};
 function choice(label,options,value,run,key){return h('label',{},label,h('select',{onchange:e=>change(()=>run(e.target.value),1),'data-key':key},options.map(o=>{const [v,t]=Array.isArray(o)?o:[o,o];return h('option',{value:v,selected:v===value,title:t},t)})))}
 function text(label,key,more){return h('label',{},label,h(more||'input',{type:more?null:'text',value:spec[key]||'','data-key':key,oninput:e=>change(()=>{spec[key]=e.target.value})}))}
-function panel(){const lines=[h('div',{key:'words'},text('Title','title','textarea'),text('Authors','authors'),text('Affiliation','affiliation')),shown.sets.map(set),shown.tables.map(figure)];
+const TEXTS={Abstract:'abstract',Introduction:'introduction',Methods:'methods',Discussion:'discussion',Conclusion:'conclusion',Acknowledgments:'acknowledgments'};
+function panel(){const lines=[h('div',{key:'words'},text('Title','title','textarea'),text('Authors','authors'),text('Affiliation','affiliation')),
+h('details',{key:'texts',open:(side.querySelector('details')||{}).open},h('summary',{},'Text',h('span',{},'abstract, introduction, methods …')),h('p',{},'An empty line begins a paragraph. Without an abstract here, one is written from the numbers.'),Object.entries(TEXTS).map(([l,k])=>text(l,k,'textarea'))),
+shown.sets.map(set),shown.tables.map(figure)];
 const checks=[...shown.sets,...shown.tables].flatMap(g=>g.checks);if(checks.length)lines.push(h('section',{key:'check'},h('h2',{},'To check',h('span',{},checks.length)),h('ul.notes',{},checks.map(c=>h('li',{},c)))));
 const out=spec.sets.flatMap(s=>s.states.filter(x=>x.unused&&!s.states.some(y=>y.unused&&needs(y,x))).map(x=>[s,x])),left=shown.left,off=(spec.tables||[]).filter(t=>t.unused),idle=shown.idle; // what was left out stays in the input, with a mark
 if(left.length||out.length||off.length||idle.length)lines.push(h('section',{key:'left'},h('h2',{},'Not used',h('span',{},left.length+out.length+off.length+idle.length)),h('ul',{},

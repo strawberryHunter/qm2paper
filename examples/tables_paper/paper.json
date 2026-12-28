@@ -1,5 +1,5 @@
 {
-  "made by": "qm2paper 1.1.0 20cf848e2d12",
+  "made by": "qm2paper 1.2.0 eed646f0be67",
   "title": "PMF against CV; PMF over d(C–H) and d(O–H); kcat and Km by variant",
   "authors": "",
   "affiliation": "",
@@ -38,5 +38,5 @@
       "error": [3, 5]
     }
   ],
-  "// files as written": "24428351 46c30a1c 521cce4a 85f93f24 97fa1d73 c01fc4d4 cfde2c1d e105d046 e5282e87 fb641f73 fd58f013"
+  "// files as written": "1606a4c9 4a94f5fd 7531c074 8012f735 85f93f24 97fa1d73 af1d5c0c cfde2c1d dc38808d e105d046 f47e7097"
 }

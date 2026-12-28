@@ -73,7 +73,7 @@ In a public repository everyone can read these files. They contain the names of 
 qm2paper
 ```
 
-Drop a folder or files on the page, or paste cells from a spreadsheet. At the left you can rename, reorder and leave out states, and choose the energy, the unit, the zero of the scale, the level of theory and, if your frequency jobs offer more than one, the temperature. The paper follows at the right. Point at a number to see where it comes from.
+Drop a folder or files on the page, or paste cells from a spreadsheet. At the left you can rename, reorder and leave out states, and choose the energy, the unit, the zero of the scale, the level of theory and, if your frequency jobs offer more than one, the temperature. **Text** opens fields for the abstract, introduction, methods, discussion, conclusion and acknowledgments. The paper follows at the right. Point at a number to see where it comes from.
 
 On a remote machine, `qm2paper` prints the `ssh` command that brings the page to your own computer.
 
@@ -256,7 +256,7 @@ pip install https://github.com/strawberryHunter/qm2paper/archive/refs/heads/main
 
 | 터미널에 치는 것 | 하는 일 |
 |---|---|
-| `qm2paper` | 브라우저 화면이 열립니다. 폴더나 파일을 끌어다 놓으면 됩니다. |
+| `qm2paper` | 브라우저 화면이 열립니다. 폴더나 파일을 끌어다 놓고, 왼쪽 **Text**에서 초록부터 결론까지 직접 씁니다. |
 | `qm2paper 내_계산_폴더` | 화면 없이 바로 만듭니다. |
 | `qm2paper pmf.csv` | CSV나 엑셀 파일도 됩니다. CV에 따른 PMF, 실험값 표 등 |
 | `qm2paper input.json` | 이름, 순서, 제목을 JSON으로 정합니다. |

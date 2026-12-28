@@ -582,6 +582,38 @@ class Clicks:
         self.becomes(lambda: (self.text('.authors'), self.text('.affiliation')), ('A. Author, B. Writer', 'Somewhere'))
         self.assertEqual(page.title(), '%s · QM2Paper' % os.path.basename(self.dir))
 
+    def test_the_texts(self):
+        """They are folded away until somebody writes, and stay open while the paper is made again."""
+        page = self.start('--gui', self.reaction())
+        self.opened()
+        self.assertFalse(page.is_visible('[data-key=introduction]'))
+        page.click('summary')
+        first = page.locator('[data-key=introduction]')
+        first.click()
+        page.keyboard.type('One reason.')
+        self.says('Introduction One reason.')
+        page.keyboard.press('Enter')
+        page.keyboard.press('Enter')
+        page.keyboard.type('Another reason.')
+        self.becomes(lambda: self.paper().eval_on_selector_all('p', 'all => all.map(x => x.textContent).filter(x => /reason/.test(x))'), ['One reason.', 'Another reason.'])
+        self.assertEqual(page.evaluate('[document.activeElement.dataset.key, document.activeElement.value]'), ['introduction', 'One reason.\n\nAnother reason.'])
+        for key, words in (('abstract', 'What was found.'), ('methods', 'How it was done.'), ('discussion', 'What it means.'), ('conclusion', 'What remains.'), ('acknowledgments', 'Thanks.')):
+            page.fill('[data-key=%s]' % key, words)
+        text = self.text()
+        found = [text.find(x) for x in ('What was found.', 'One reason.', 'How it was done.', 'above R', 'What it means.', 'Conclusion What remains.', 'Acknowledgments Thanks.')]
+        self.assertEqual((min(found) >= 0, found), (True, sorted(found)), text)
+        with zipfile.ZipFile(io.BytesIO(self.saved('#zip')[1])) as z:                # and they go along
+            given = json.loads(z.read(next(x for x in z.namelist() if x.endswith('paper.json'))))
+        self.assertEqual((given['introduction'], given['acknowledgments']), ('One reason.\n\nAnother reason.', 'Thanks.'))
+        page.fill('[data-key=abstract]', '')
+        page.fill('[data-key=introduction]', '')
+        self.becomes(lambda: [x in self.text() for x in ('What was found.', 'Introduction', 'Three stationary points were calculated')], [False, False, True])
+        self.assertTrue(page.is_visible('[data-key=discussion]'))
+        page.click('summary')
+        page.fill('[data-key=title]', 'Changed')
+        self.says('Changed')
+        self.assertFalse(page.is_visible('[data-key=discussion]'))
+
     def test_korean(self):
         """A syllable is composed key by key. A field that is exchanged in between would break it."""
         page = self.start('--gui', self.reaction())
@@ -1476,6 +1508,15 @@ class Clicks:
             row = page.evaluate("""() => { const r = [...document.querySelectorAll('.si tr')].find(x => x.querySelector('small')), a = r.cells[1], t = a.getBoundingClientRect(), s = a.querySelector('small').getBoundingClientRect();
                 return [...r.cells].map(c => { const x = getComputedStyle(c, '::before'); return [x.display, parseFloat(x.height) >= s.bottom - t.top - 4] }) }""")
             self.assertEqual(row, [['inline-block', True]] * len(row))      # a number and its source are one piece: Safari tears the rows of tables
+
+    def test_letters_at_the_edge_of_a_page(self):
+        """Chrome prints a page of 680.3 pixels that it laid out with 681, and cuts off what is beyond."""
+        p = qp.run(os.path.join(os.path.dirname(qp.__file__), 'examples', 'diels-alder'), output=self.at('out'), formats=['html'])
+        page = self.browser.new_page(viewport={'width': 681, 'height': 1000})
+        self.addCleanup(page.close)
+        page.goto(pathlib.Path(p.outputs['html']).as_uri())
+        page.emulate_media(media='print')
+        self.assertLessEqual(max(page.evaluate("[...document.querySelector('main').children].map(e => e.getBoundingClientRect().right)")), 680.3)
 
     def test_a_long_table_fills_both_columns(self):
         """Firefox breaks no table between two columns, and prints only half of the row at the end of a page."""
